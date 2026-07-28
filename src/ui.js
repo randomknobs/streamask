@@ -59,5 +59,8 @@ export function setupUI({ onReroll, onAutoTick, onToggleSkin, onToggleShards, on
       // посреди чистого кадра, который H должен был расчистить целиком.
       document.body.classList.toggle('hide-cursor');
     }
+    // компактный режим — чистое CSS-состояние на классе панели (см. index.html
+    // #ui.compact), реролл/сид его не видят и никак не трогают.
+    if(e.key==='c'||e.key==='C'||e.key==='с'||e.key==='С') $('ui').classList.toggle('compact');
   });
 }

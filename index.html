@@ -17,8 +17,15 @@
   #gl { position:absolute; inset:0; }
   #ui { position:fixed; left:14px; top:14px; z-index:10; display:flex; flex-direction:column;
         gap:8px; padding:12px; background:rgba(12,13,17,.82); border:1px solid #23252e;
-        border-radius:6px; backdrop-filter: blur(8px); max-width:250px; }
+        border-radius:6px; backdrop-filter: blur(8px); max-width:250px;
+        max-height:100vh; overflow-y:auto; }
   #ui.hidden { display:none; }
+  /* компактный режим (клавиша C) - масштаб панели целиком (шрифт+отступы),
+     zoom вместо transform:scale — тот реально переcчитывает scrollHeight для
+     overflow-y:auto выше, transform его бы не тронул и скролл остался бы
+     "полноразмерным" под визуально уменьшенным содержимым. Состояние живёт
+     только в классе на #ui — реролл/сид его не видят и не трогают. */
+  #ui.compact { zoom:0.7; }
   .row { display:flex; gap:6px; align-items:center; }
   button { background:#181a21; color:var(--fg); border:1px solid #2c2f3a; border-radius:4px;
            padding:6px 10px; font:inherit; cursor:pointer; }
@@ -143,7 +150,7 @@
     <button id="collectionBtn">collection <span id="galleryCount">0/40</span></button>
   </div>
 
-  <div class="lbl">H — hide panel</div>
+  <div class="lbl">H — hide panel · C — compact</div>
 </div>
 
 <div id="galleryModal" class="modal-hidden">
