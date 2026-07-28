@@ -8,11 +8,22 @@ export function setupUI({ onReroll, onAutoTick, onToggleSkin, onToggleShards, on
                            onDensity, onMouthReaction, onChroma, onSave, onOpenCollection,
                            onToggleRecord, onShare }){
   let autoTimer = null;
+  let autoInterval = +$('autoInterval').value;
 
   $('reroll').onclick = () => onReroll();
   $('auto').onclick = e => {
     if(autoTimer){ clearInterval(autoTimer); autoTimer=null; e.target.classList.remove('on'); }
-    else { autoTimer = setInterval(()=>onAutoTick(), 8000); e.target.classList.add('on'); }
+    else { autoTimer = setInterval(()=>onAutoTick(), autoInterval); e.target.classList.add('on'); }
+  };
+  $('autoInterval').oninput = e => {
+    autoInterval = +e.target.value;
+    $('autoIntervalVal').textContent = autoInterval + ' ms';
+    // подхватываем новый интервал сразу, не дожидаясь текущего тика —
+    // пересоздаём setInterval, а не просто меняем переменную для next run.
+    if (autoTimer){
+      clearInterval(autoTimer);
+      autoTimer = setInterval(()=>onAutoTick(), autoInterval);
+    }
   };
   $('skin').onclick   = e => { const on = onToggleSkin();   e.target.classList.toggle('on', on); };
   $('shards').onclick = e => { const on = onToggleShards(); e.target.classList.toggle('on', on); };
