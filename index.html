@@ -107,6 +107,7 @@
   <select id="devices"></select>
   <div class="row">
     <label class="chk"><input id="twoFacesToggle" type="checkbox"> 2 faces</label>
+    <label class="chk"><input id="collideToggle" type="checkbox"> collide</label>
   </div>
   <div class="lbl">left face</div>
   <div class="row">
@@ -171,6 +172,11 @@
     <button id="reroll2">new</button>
     <button id="auto2">auto</button>
     <button id="freeze2">freeze</button>
+  </div>
+  <div class="lbl">auto interval</div>
+  <div class="row">
+    <input id="autoInterval2" type="range" min="1" max="3000" step="1" value="2000">
+    <span id="autoIntervalVal2" style="font-size:11px;color:var(--dim);min-width:52px;text-align:right;">2000 ms</span>
   </div>
   <div class="row">
     <button id="skin2">skin</button><button id="shards2">shards</button><button id="crown2">crown</button>

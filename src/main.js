@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { reseed, seedFrom } from './rng.js';
 import { palette } from './palette.js';
 import { loadLandmarker, createFaceTracker, createBlendshapeSmoother, createLandmarkSmoother,
-         toWorld, matchFaces } from './tracking.js';
+         toWorld, assignFaceSlots, updateFaceFoundState, computeFaceOpacity } from './tracking.js';
 import * as skinLayer from './layers/skin.js';
 import * as shardsLayer from './layers/shards.js';
 import * as mouthLayer from './layers/mouth.js';
@@ -31,6 +31,18 @@ const FACE_FADE_MS = 400;
 // миллисекунды после каждого зафиксированного удара, дальше beatFlash сам
 // падает в 0. Один общий микрофон/анализатор на оба лица (фаза 9 п.5).
 const BEAT_FLASH_MS = 100;
+
+// ─── фаза 9, часть C: режим столкновений (тумблер "collide") ──────────────
+// Работает только когда реально трекаются оба лица. Не триггерит удар на
+// каждом кадре пересечения габаритных сфер — только на "восходящем фронте"
+// (только что начали пересекаться) со скоростью сближения выше порога, с
+// коротким кулдауном — иначе один затяжной контакт сыпал бы десятками ударов
+// подряд вместо одного. Скорость сближения (не факт пересечения сам по себе)
+// задаёт силу — резко навстречу друг другу равно сильнее отрыв.
+const COLLIDE_RADIUS_K = 1.3;            // габаритная сфера лица = anchor scale (IPD) × это
+const COLLIDE_VELOCITY_THRESHOLD = 0.4;  // мин. скорость сближения центроидов (ед./с), ниже — не удар
+const COLLIDE_SPEED_NORMALIZATION = 2.0; // скорость сближения, дающая strength=1 (полный эффект)
+const COLLIDE_COOLDOWN_MS = 600;         // не триггерить повторно раньше, чем через это время
 
 const $ = id => document.getElementById(id);
 const video = $('cam'), canvas = $('gl'), statusEl = $('status'), errEl = $('err');
@@ -96,11 +108,13 @@ function createFaceRig(idSuffix){
     // другое трекается нормально).
     faceEverSeen: false, faceLostAt: null, fadeInStart: null, fadeInFrom: 1, maskOpacity: 1,
     // центроид этого лица В МИРОВОМ пространстве на прошлом кадре — для
-    // сопоставления лиц между кадрами (см. matchFaces в tracking.js).
+    // сопоставления лиц между кадрами (см. assignFaceSlots в tracking.js).
     prevCentroid: null,
     // rig1 активна всегда; rig2 — только пока включён тумблер "2 faces"
-    // (см. toggleTwoFaces). Неактивный rig игнорируется в loop() целиком —
-    // ни трекинг, ни рендер-состояние для него не трогаются.
+    // (см. toggleTwoFaces). "Активна" значит "может получить лицо в
+    // сопоставлении слотов" — деактивированный rig2 НЕ ищет лицо заново, но
+    // ПРОДОЛЖАЕТ доигрывать затухание уже показанной маски (см. loop()),
+    // а не пропадает мгновенно.
     active: true,
   };
 }
@@ -186,6 +200,14 @@ function regenerateShardsOnly(rig){
 // клик по тумблеру) лицо генерируется со случайным сидом, как обычный реролл.
 // Выключение НЕ уничтожает rig2 — второй набор слоёв остаётся жить (скрытым),
 // повторное включение не рероллит его заново.
+//
+// Выключение НЕ прячет маску мгновенно: rig2.active=false просто говорит
+// сопоставлению слотов в loop() больше не искать для rig2 лицо — дальше
+// updateFaceFoundState/computeFaceOpacity (tracking.js) сами доигрывают
+// немедленное затухание (минуя HOLD) и полностью чистят состояние rig2
+// после его завершения (см. loop(), фаза 9 часть A). Никакой ручной
+// anchor.visible=false здесь не нужен и не должен быть — иначе смысл
+// затухания (плавно, а не рывком) теряется.
 function toggleTwoFaces(on, seedForActivation){
   if (on){
     if (!rig2Initialized){
@@ -198,9 +220,6 @@ function toggleTwoFaces(on, seedForActivation){
     rig2.active = true;
   } else {
     rig2.active = false;
-    // иначе последний рендер до выключения тумблера останется висеть —
-    // per-frame скрытие/opacity ниже в loop() для неактивного rig не выполняется.
-    rig2.anchor.visible = false;
     panel2Controls?.stopAuto();
   }
   $('ui2').classList.toggle('off', !on);
@@ -650,19 +669,14 @@ function setLayersOpacity(rig, v){
 }
 
 // Обрабатывает ОДИН найденный в этом кадре raw-face для конкретного rig —
-// сглаживание лендмарков, анкер, геометрия слоёв, блендшейпы. Идентична
-// логике до фазы 9, просто читает/пишет rig.* вместо глобальных переменных.
-function processFaceFrame(rig, lmsRaw, blendCategories, now){
-  if (rig.faceLostAt !== null){
-    // лицо вернулось — сброс сглаживания лендмарков (маска садится на
-    // место сразу, без "подползания" за несколько кадров) и плавный
-    // fade-in С ТОЙ ТОЧКИ, на которой остановилось затухание, а не с 0.
-    rig.lmSmoother.reset();
-    rig.fadeInStart = now;
-    rig.fadeInFrom = rig.maskOpacity;
-    rig.faceLostAt = null;
-  }
-  rig.faceEverSeen = true;
+// сглаживание лендмарков, анкер, геометрия слоёв, блендшейпы. faceEverSeen/
+// faceLostAt/fadeInStart здесь больше НЕ трогаются — ими управляет чистая
+// updateFaceFoundState (tracking.js), вызывается ДО этой функции в loop().
+// justRegained — сигнал ОТТУДА "лицо только что вернулось после потери":
+// сброс сглаживания лендмарков (маска садится на место сразу, без
+// "подползания" за несколько кадров), см. createLandmarkSmoother.reset().
+function processFaceFrame(rig, lmsRaw, blendCategories, justRegained){
+  if (justRegained) rig.lmSmoother.reset();
 
   // сглаживаем лендмарки ОДИН раз здесь — все слои ниже (анкер, кожа, рот,
   // глаза, брови) ЭТОГО лица читают этот же массив, лаг между слоями из-за
@@ -690,11 +704,12 @@ function processFaceFrame(rig, lmsRaw, blendCategories, now){
   }
 }
 
-// видимость слоёв (тумблеры + был ли хоть раз найден) и opacity удержания/
-// затухания — каждый кадр безусловно, независимо от того, найдено ли лицо
-// СЕЙЧАС (статус трекинга выражается через opacity, не через мгновенное
-// скрытие, см. FACE_HOLD_MS/FACE_FADE_MS вверху файла).
-function updateFaceVisibilityAndOpacity(rig, now){
+// Применяет УЖЕ ПОСЧИТАННЫЕ (computeFaceOpacity, tracking.js) faceEverSeen/
+// maskOpacity к реальным объектам сцены — видимость слоёв (тумблеры + был
+// ли хоть раз найден) и сама прозрачность. Каждый кадр безусловно,
+// независимо от того, найдено ли лицо СЕЙЧАС (статус трекинга выражается
+// через opacity, не через мгновенное скрытие).
+function applyFaceRenderState(rig){
   rig.anchor.visible = rig.faceEverSeen;
   if(rig.skin) rig.skin.object3D.visible = rig.showSkin;
   if(rig.mouth) rig.mouth.object3D.visible = rig.showMouth;
@@ -702,21 +717,6 @@ function updateFaceVisibilityAndOpacity(rig, now){
   if(rig.crown) rig.crown.object3D.visible = rig.showCrown;
   if(rig.eyes) rig.eyes.object3D.visible = rig.showEyes;
   if(rig.brows) rig.brows.object3D.visible = rig.showBrows;
-
-  // opacity считается от wall-clock (now), не от кадров видео — иначе
-  // затухание/проявление шло бы рывками по частоте камеры (~30) вместо
-  // плавных FACE_FADE_MS=400 по герцовке экрана.
-  if (rig.faceLostAt !== null){
-    const missingFor = now - rig.faceLostAt;
-    rig.maskOpacity = missingFor <= FACE_HOLD_MS ? 1
-      : 1 - Math.min(1, (missingFor - FACE_HOLD_MS) / FACE_FADE_MS);
-  } else if (rig.fadeInStart !== null){
-    const t = Math.min(1, (now - rig.fadeInStart) / FACE_FADE_MS);
-    rig.maskOpacity = THREE.MathUtils.lerp(rig.fadeInFrom, 1, t);
-    if (t >= 1) rig.fadeInStart = null;
-  } else {
-    rig.maskOpacity = 1;
-  }
   if (rig.faceEverSeen) setLayersOpacity(rig, rig.maskOpacity);
 }
 
@@ -724,8 +724,12 @@ function updateFaceVisibilityAndOpacity(rig, now){
 // (живой внешний вход), не генеративная анимация. audioState/beatFlash —
 // общие на оба лица (один микрофон, см. audioAnalyzer выше), каждый rig
 // применяет их к своим же слоям.
-function applyAudioAndAnimate(rig, now, beatFlash){
-  if (!rig.skin) return;
+function applyAudioAndAnimate(rig, now, beatFlash, dt){
+  // faceEverSeen===false — либо ещё ни разу не показывалась (перед первым
+  // обнаружением), либо полностью погашена и очищена (см. computeFaceOpacity
+  // в tracking.js, часть A п.1) — анкер невидим в обоих случаях, анимировать
+  // нечего, зря тратить кадр CPU на риг, которого никто не видит.
+  if (!rig.skin || !rig.faceEverSeen) return;
   rig.skin.setAudioReactivity({ mid: audioState.mid, high: audioState.high, beatFlash });
   if (rig.mouth) rig.mouth.setAudioHigh(audioState.high);
 
@@ -733,28 +737,89 @@ function applyAudioAndAnimate(rig, now, beatFlash){
     const t = (now - rig.t0)/1000;
     rig.skin.setTime(t);
     if(rig.mouth) rig.mouth.setFrame(t, rig.jawOpen);
-    if(rig.shards) rig.shards.update({ t, mouthEnergy: rig.mouthEnergy * rig.mouthReactionMul, audioLow: audioState.low });
+    // dt/anchorMatrixWorld — фаза 9 часть C, нужны только уже оторвавшимся
+    // (free) осколкам, физика которых интегрируется в мировом пространстве
+    // (см. shards.js). Для обычных (прикреплённых) осколков — no-op.
+    if(rig.shards) rig.shards.update({ t, mouthEnergy: rig.mouthEnergy * rig.mouthReactionMul,
+      audioLow: audioState.low, dt, anchorMatrixWorld: rig.anchor.matrixWorld });
   }
+}
+
+// ─── фаза 9, часть C: столкновение масок ───────────────────────────────
+let collideEnabled = false;
+let collidePrevDistance = null;
+let collideLastAt = -Infinity;
+const collideP1 = new THREE.Vector3(), collideP2 = new THREE.Vector3(), collideDir = new THREE.Vector3();
+const collideContact = new THREE.Vector3(), collideC1Local = new THREE.Vector3(), collideC2Local = new THREE.Vector3();
+const collideInv1 = new THREE.Matrix4(), collideInv2 = new THREE.Matrix4();
+
+// Дешёвая проверка: две габаритные СФЕРЫ (не полный меш) вокруг anchor.
+// Триггерит detachNear() на восходящем фронте пересечения (было раздельно,
+// стало пересечено) со скоростью сближения выше порога — см. константы
+// COLLIDE_* вверху файла. Никогда не трогает генерацию/сид (detachNear в
+// shards.js использует свой независимый physicsRng).
+function checkCollision(now, dt){
+  if (!collideEnabled || !rig2.active || dt <= 0){ collidePrevDistance = null; return; }
+  if (!rig1.faceEverSeen || !rig2.faceEverSeen || rig1.maskOpacity <= 0 || rig2.maskOpacity <= 0){
+    collidePrevDistance = null;
+    return;
+  }
+
+  collideP1.setFromMatrixPosition(rig1.anchor.matrixWorld);
+  collideP2.setFromMatrixPosition(rig2.anchor.matrixWorld);
+  const r1 = rig1.anchor.matrixWorld.getMaxScaleOnAxis() * COLLIDE_RADIUS_K;
+  const r2 = rig2.anchor.matrixWorld.getMaxScaleOnAxis() * COLLIDE_RADIUS_K;
+  const distance = collideP1.distanceTo(collideP2);
+  const overlapping = distance < r1 + r2;
+
+  if (collidePrevDistance !== null){
+    const closingSpeed = (collidePrevDistance - distance) / dt;
+    if (overlapping && closingSpeed > COLLIDE_VELOCITY_THRESHOLD && now - collideLastAt > COLLIDE_COOLDOWN_MS){
+      collideLastAt = now;
+      const strength = Math.min(1, (closingSpeed - COLLIDE_VELOCITY_THRESHOLD) / COLLIDE_SPEED_NORMALIZATION);
+      collideDir.copy(collideP2).sub(collideP1).normalize(); // от rig1 к rig2
+      // точка контакта — примерно на границе сфер, между центрами
+      // пропорционально их радиусам.
+      collideContact.copy(collideP1).lerp(collideP2, r1/(r1+r2));
+
+      collideInv1.copy(rig1.anchor.matrixWorld).invert();
+      collideC1Local.copy(collideContact).applyMatrix4(collideInv1);
+      collideInv2.copy(rig2.anchor.matrixWorld).invert();
+      collideC2Local.copy(collideContact).applyMatrix4(collideInv2);
+
+      rig1.shards?.detachNear({ contactPointLocal: collideC1Local, impulseDirWorld: collideDir.clone().negate(),
+        strength, anchorMatrixWorld: rig1.anchor.matrixWorld });
+      rig2.shards?.detachNear({ contactPointLocal: collideC2Local, impulseDirWorld: collideDir,
+        strength, anchorMatrixWorld: rig2.anchor.matrixWorld });
+    }
+  }
+  collidePrevDistance = distance;
 }
 
 /* ────────────────────────── loop ──────────────────────────────── */
 let lastTs = -1, frames = 0, fps = 0, fpsT = performance.now();
+let lastLoopNow = performance.now(); // для dt (столкновения/физика оторвавшихся осколков, часть C)
 
 function loop(){
   requestAnimationFrame(loop);
   if(!landmarker || video.readyState < 2) return;
 
   const now = performance.now();
+  const dt = Math.min(0.1, Math.max(0, (now - lastLoopNow) / 1000)); // клампим - вкладка в фоне не должна дать один гигантский скачок физики
+  lastLoopNow = now;
   if(video.currentTime !== lastTs){
     lastTs = video.currentTime;
     const res = landmarker.detectForVideo(video, now);
     const rawFaces = res.faceLandmarks || [];
     const rawBlend = res.faceBlendshapes || [];
 
-    // фаза 9: сопоставление лиц по близости центроида (см. matchFaces в
+    // фаза 9: сопоставление лиц по близости центроида (см. assignFaceSlots в
     // tracking.js) — MediaPipe не держит стабильный порядок в массиве.
     // numSlots=1, пока вторая панель выключена: второе обнаруженное лицо
-    // (если есть) просто игнорируется целиком, как и до фазы 9.
+    // (если есть) просто игнорируется целиком. assignFaceSlots (в отличие от
+    // прежнего matchFaces напрямую) дополнительно гарантирует: когда сырых
+    // лиц меньше двух, единственное всегда достаётся слоту 0 (rig1) — часть
+    // A п.3, устраняет залипание rig2 на человеке, оставшемся в кадре одному.
     const rigs = [rig1, rig2];
     const numSlots = rig2.active ? 2 : 1;
     const rawCentroids = rawFaces.map(lms => {
@@ -762,20 +827,22 @@ function loop(){
       return { x: v.x, y: v.y };
     });
     const prevCentroids = rigs.slice(0, numSlots).map(r => r.prevCentroid);
-    const slots = matchFaces(rawCentroids, prevCentroids);
+    const slots = assignFaceSlots(rawCentroids, prevCentroids);
 
-    for (let i=0; i<numSlots; i++){
+    // updateFaceFoundState вызывается для ОБОИХ ригов на КАЖДОМ кадре видео
+    // безусловно — не только для i<numSlots: деактивированный rig2 обязан
+    // продолжать получать found=false, чтобы его немедленное затухание
+    // (см. tracking.js) реально проигрывалось, а не замирало на середине.
+    for (let i=0; i<2; i++){
       const rig = rigs[i];
-      const rawIdx = slots[i];
-      if (rawIdx !== -1){
-        rig.prevCentroid = rawCentroids[rawIdx];
-        processFaceFrame(rig, rawFaces[rawIdx], rawBlend[rawIdx]?.categories, now);
-      } else if (rig.faceEverSeen && rig.faceLostAt === null){
-        // лицо потеряно — НЕ трогаем геометрию/анкер: раз processFaceFrame
-        // не вызывается, все позиции остаются на последних валидных
-        // значениях сами по себе. Только отмечаем момент потери.
-        rig.faceLostAt = now;
-      }
+      const rawIdx = i < numSlots ? slots[i] : -1;
+      const found = rawIdx !== -1;
+      if (found) rig.prevCentroid = rawCentroids[rawIdx];
+
+      const wasLost = rig.faceLostAt !== null;
+      Object.assign(rig, updateFaceFoundState(rig, { found, enabled: rig.active, now, holdMs: FACE_HOLD_MS }));
+
+      if (found) processFaceFrame(rig, rawFaces[rawIdx], rawBlend[rawIdx]?.categories, wasLost);
     }
   }
 
@@ -788,12 +855,16 @@ function loop(){
   const beatFlash = now < beatFlashUntil ? 1 : 0;
   $('audioMeterFill').style.width = (audioState.level*100).toFixed(1) + '%';
 
-  updateFaceVisibilityAndOpacity(rig1, now);
-  applyAudioAndAnimate(rig1, now, beatFlash);
-  if (rig2.active){
-    updateFaceVisibilityAndOpacity(rig2, now);
-    applyAudioAndAnimate(rig2, now, beatFlash);
-  }
+  // opacity — КАЖДЫЙ rAF-тик, не только на кадрах видео (иначе анимация шла
+  // бы рывками по частоте камеры ~30 вместо герцовки экрана), для ОБОИХ
+  // ригов безусловно — деактивированному rig2 это и доигрывает затухание.
+  Object.assign(rig1, computeFaceOpacity(rig1, { enabled: rig1.active, now, holdMs: FACE_HOLD_MS, fadeMs: FACE_FADE_MS }));
+  Object.assign(rig2, computeFaceOpacity(rig2, { enabled: rig2.active, now, holdMs: FACE_HOLD_MS, fadeMs: FACE_FADE_MS }));
+  applyFaceRenderState(rig1);
+  applyFaceRenderState(rig2);
+  checkCollision(now, dt); // до update() слоёв - оторвавшиеся этот кадр осколки сразу рисуются free, без лишнего кадра задержки
+  applyAudioAndAnimate(rig1, now, beatFlash, dt);
+  applyAudioAndAnimate(rig2, now, beatFlash, dt);
 
   renderer.render(scene, camera);
 
@@ -868,6 +939,7 @@ setupGlobalControls({
   onToggleRecord: () => toggleRecording(),
   onShare: () => doShare(),
   onToggleTwoFaces: on => { toggleTwoFaces(on); updateUrlHash(); },
+  onToggleCollide: on => { collideEnabled = on; if (!on) collidePrevDistance = null; },
 });
 
 $('galleryModalBackdrop').onclick = () => closeCollection();

@@ -176,6 +176,98 @@ function centroidDist(a, b){
   return Math.sqrt(dx*dx + dy*dy);
 }
 
+// фаза 9, часть A п.3: слот 1 (правая панель) получает лицо СТРОГО когда
+// сырых лиц реально ≥2 одновременно. Единственное оставшееся (или полное
+// отсутствие) лицо всегда достаётся слоту 0 — даже если секунду назад
+// именно слот 1 вёл именно этого человека: никакой sticky-идентичности
+// через центроид для перехода "было двое, осталось одно". Без этого правила
+// riг2 продолжал бы вести человека, оставшегося в кадре в одиночестве,
+// вместо честного затухания (и ровно это давало баг "маска второго слота
+// залипает навсегда" при выключении тумблера "2 faces").
+export function assignFaceSlots(rawCentroids, prevCentroids){
+  const numSlots = prevCentroids.length;
+  if (numSlots < 2 || rawCentroids.length < 2){
+    const slots = new Array(numSlots).fill(-1);
+    if (numSlots > 0 && rawCentroids.length > 0){
+      slots[0] = matchFaces(rawCentroids, [prevCentroids[0] ?? null])[0];
+    }
+    return slots;
+  }
+  return matchFaces(rawCentroids, prevCentroids);
+}
+
+// фаза 9, часть A: удержание/затухание лица — теперь как ДВЕ отдельные
+// чистые функции вместо одного блока в main.js, чтобы поведение можно было
+// проверить в node (см. verify в scratchpad) без DOM/THREE.
+//
+// updateFaceFoundState — вызывается на ГРАНИЦЕ кадра видео (detectForVideo),
+// не на каждый rAF-тик: только тогда меняется сам факт "найдено ли лицо".
+// enabled=false (риг выключен — тумблер "2 faces" снят) переводит потерю
+// лица в НЕМЕДЛЕННОЕ затухание, минуя восьмисекундное удержание — п.1:
+// "немедленно запускает fade-out". enabled=true (обычная временная потеря,
+// риг всё ещё включён) — обычный HOLD, как и раньше (п.2).
+export function updateFaceFoundState(state, { found, enabled, now, holdMs }){
+  let { faceEverSeen, faceLostAt, fadeInStart, fadeInFrom } = state;
+  if (found){
+    if (faceLostAt !== null){
+      fadeInStart = now;
+      fadeInFrom = state.maskOpacity;
+      faceLostAt = null;
+    }
+    faceEverSeen = true;
+  } else if (faceEverSeen && faceLostAt === null){
+    faceLostAt = now;
+    fadeInStart = null; // были на середине fade-in - отменяем, идём на затухание
+  }
+
+  // риг выключен (тумблер "2 faces" снят) — НЕМЕДЛЕННО в фазу затухания,
+  // минуя (или прерывая НА СЕРЕДИНЕ) восьмисекундное удержание. Проверяем
+  // безусловно каждый кадр, а не только в момент самой потери — иначе риг,
+  // уже сидящий в HOLD от естественной потери лица на момент выключения
+  // тумблера, доиграл бы удержание до конца вместо немедленного затухания
+  // (п.1: "немедленно запускает fade-out"). Math.min — не отматываем
+  // затухание НАЗАД, если оно уже и так продвинулось дальше этой точки.
+  if (!enabled && faceLostAt !== null){
+    faceLostAt = Math.min(faceLostAt, now - holdMs);
+    fadeInStart = null;
+  }
+
+  return { ...state, faceEverSeen, faceLostAt, fadeInStart, fadeInFrom };
+}
+
+// computeFaceOpacity — вызывается КАЖДЫЙ rAF-тик (не только на кадрах
+// видео) от свежего wall-clock now, иначе анимация шла бы рывками по
+// частоте камеры (~30) вместо герцовки экрана. При enabled===false и
+// полностью погасшем состоянии (maskOpacity<=0) целиком чистит состояние
+// трекинга — п.1: "последний кадр не оставлять", следующая активация этого
+// рига начинается с холодного старта, а не с протухших данных.
+export function computeFaceOpacity(state, { enabled, now, holdMs, fadeMs }){
+  let { faceEverSeen, faceLostAt, fadeInStart, fadeInFrom, maskOpacity } = state;
+
+  if (faceLostAt !== null){
+    const missingFor = now - faceLostAt;
+    maskOpacity = missingFor <= holdMs ? 1 : 1 - Math.min(1, (missingFor - holdMs) / fadeMs);
+  } else if (fadeInStart !== null){
+    const t = Math.min(1, (now - fadeInStart) / fadeMs);
+    maskOpacity = fadeInFrom + (1 - fadeInFrom) * t;
+    if (t >= 1) fadeInStart = null;
+  } else {
+    // faceEverSeen===false здесь означает "риг в состоянии покоя после
+    // полной очистки (см. ниже) или ещё ни разу не активирован" — opacity
+    // тогда честно 0 (а не 1), хоть на рендер это и не влияет (visible уже
+    // false гейтит всё), чтобы состояние не выглядело противоречиво само
+    // по себе (maskOpacity=1 у рига, которого нет и не было).
+    maskOpacity = faceEverSeen ? 1 : 0;
+  }
+
+  if (!enabled && faceEverSeen && maskOpacity <= 0 && fadeInStart === null){
+    faceEverSeen = false;
+    faceLostAt = null;
+  }
+
+  return { faceEverSeen, faceLostAt, fadeInStart, fadeInFrom, maskOpacity, visible: faceEverSeen };
+}
+
 // базис лица (позиция+ориентация+масштаб анкера). Лендмарки на входе уже
 // сглажены (см. createLandmarkSmoother выше) — второе сглаживание поверх
 // не нужно и не делается: базис пересчитывается заново из уже сглаженных

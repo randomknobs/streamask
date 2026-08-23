@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { R, RI, pick } from '../rng.js';
+import { R, RI, pick, createRng, seedFrom } from '../rng.js';
 import { fadeGroupMaterials } from './fade.js';
 
 // фаза 7: реакция на нижнюю полосу анализатора (см. update() ниже) —
@@ -7,6 +7,27 @@ import { fadeGroupMaterials } from './fade.js';
 // наружу на 0.6 своей единицы длины.
 const AUDIO_SCALE_K = .8;
 const AUDIO_PUSH_K = .6;
+
+// ─── фаза 9, часть C: столкновение масок — физика оторвавшихся осколков ───
+// Держим дёшево: простой Эйлер с затуханием, без коллизий осколок-осколок
+// (только лицо-лицо, см. main.js checkCollision/detachNear). Все параметры —
+// здесь, в начале модуля.
+const PHYSICS_GRAVITY = 2.2;      // единиц/с² вниз (мировой -Y)
+const PHYSICS_DAMPING = 0.985;    // множитель скорости за update()-тик (не за секунду)
+const PHYSICS_LIFETIME_S = 2.5;   // сколько секунд осколок летит свободным телом
+const PHYSICS_FADE_S = 0.5;       // последние столько секунд жизни — сжатие в 0 ("гаснут", см. update())
+const DETACH_FRACTION = 0.35;     // доля прикреплённых осколков В ЗОНЕ КОНТАКТА, отрывающихся при strength=1
+const DETACH_IMPULSE_K = 1.6;     // множитель силы удара -> стартовая скорость оторвавшегося осколка
+const DETACH_JITTER = 0.4;        // случайный разброс направления импульса — иначе все осколки летели бы идеально параллельно, не разлётом
+
+// физика использует СВОЙ независимый поток случайности — НЕ общий rnd
+// генерации (R/RI/pick выше): удар может случиться в любой момент сессии,
+// в зависимости от живого видео, а не от сида, и не должен сдвигать позицию
+// в общем потоке (детерминизм маски тогда зависел бы от того, сколько раз
+// и когда случился удар — см. итоговую проверку в scratchpad). Сидится
+// один раз при загрузке модуля от Date.now() — не Math.random() (CLAUDE.md:
+// Math.random() допустим только при выборе сида МАСКИ, не для этого).
+const physicsRng = createRng(seedFrom(String(Date.now())));
 
 const GEOMS = [
   ()=> new THREE.IcosahedronGeometry(1, RI(2)),
@@ -233,7 +254,12 @@ export function create(ctx){
         euler:new THREE.Euler(it.rot.x, it.rot.y, it.rot.z),
         spin:it.spin, pulse:it.pulse, ph:it.ph,
         baseScale:new THREE.Vector3(it.scale.x,it.scale.y,it.scale.z),
-        mouthK:it.mouthK, mouthInvert:it.mouthInvert
+        mouthK:it.mouthK, mouthInvert:it.mouthInvert,
+        // фаза 9, часть C: физика столкновений — free/freeAge/worldPos/vel
+        // трогаются ТОЛЬКО через detachNear()/update() ниже, никогда при
+        // генерации. pos (anchor-local) остаётся её "родным домом", куда
+        // осколок возвращается после полного затухания free-фазы.
+        free:false, freeAge:0, worldPos:null, vel:null,
       });
     });
     imesh.instanceMatrix.needsUpdate = true;
@@ -244,6 +270,12 @@ export function create(ctx){
 
   const scaleV = new THREE.Vector3();
   const posV = new THREE.Vector3();
+  // фаза 9, часть C: скретч-буферы для free-осколков — invAnchor переводит
+  // мировую физическую позицию обратно в anchor-local (imesh — ребёнок
+  // anchor, её собственные матрицы интерпретируются в его координатах),
+  // localScratch — сам результат перед compose().
+  const invAnchor = new THREE.Matrix4();
+  const localScratch = new THREE.Vector3();
 
   return {
     object3D: group,
@@ -253,17 +285,52 @@ export function create(ctx){
     // (dirX/dirY), что уже используют core-осколки от mouthEnergy, но не
     // ограничено поясом core — на удар низких реагирует весь пояс целиком.
     // При audio выключенном audioLow всегда 0, ветки — no-op.
+    //
+    // фаза 9, часть C: dt/anchorMatrixWorld — нужны ТОЛЬКО свободным
+    // (a.free) осколкам, физика которых интегрируется в МИРОВОМ
+    // пространстве (см. detachNear ниже — оторвавшийся осколок не должен
+    // двигаться вместе с лицом, как настоящий физический объект). Без
+    // anchorMatrixWorld (например пока main.js не передал её) свободные
+    // осколки просто не двигаются этот кадр — не крash, честный no-op.
     update(state){
       const t = state.t;
+      const dt = state.dt || 0;
       const mouthEnergy = state.mouthEnergy || 0;
       const audioLow = state.audioLow || 0;
       const spinMul = 1 + mouthEnergy*5;
       const touched = new Set();
+      if (state.anchorMatrixWorld) invAnchor.copy(state.anchorMatrixWorld).invert();
+
       for (const a of anim){
         a.euler.x += a.spin.x*.01*spinMul;
         a.euler.y += a.spin.y*.01*spinMul;
         a.euler.z += a.spin.z*.01*spinMul;
         q.setFromEuler(a.euler);
+
+        if (a.free){
+          if (!state.anchorMatrixWorld || dt <= 0) continue; // некуда рисовать/нечего интегрировать
+          // простой Эйлер: гравитация вниз (мировой -Y), затухание скорости
+          // за тик — никаких коллизий осколок-осколок, дёшево по конструкции.
+          a.vel.y -= PHYSICS_GRAVITY * dt;
+          a.vel.multiplyScalar(PHYSICS_DAMPING);
+          a.worldPos.addScaledVector(a.vel, dt);
+          a.freeAge += dt;
+
+          if (a.freeAge >= PHYSICS_LIFETIME_S){
+            // "гаснут" (см. PHYSICS_FADE_S ниже) — к этому моменту уже
+            // сжались до масштаба ~0, дальше просто возвращаем обычной
+            // (прикреплённой) анимации без видимого скачка.
+            a.free = false; a.freeAge = 0;
+          } else {
+            const fadeT = Math.max(0, 1 - Math.max(0, a.freeAge - (PHYSICS_LIFETIME_S - PHYSICS_FADE_S)) / PHYSICS_FADE_S);
+            scaleV.copy(a.baseScale).multiplyScalar(fadeT);
+            localScratch.copy(a.worldPos).applyMatrix4(invAnchor);
+            m.compose(localScratch, q, scaleV);
+            a.imesh.setMatrixAt(a.index, m);
+            touched.add(a.imesh);
+            continue;
+          }
+        }
 
         let sx = a.baseScale.x, sy = a.baseScale.y, sz = a.baseScale.z;
         if (a.mouthK){
@@ -295,6 +362,37 @@ export function create(ctx){
         touched.add(a.imesh);
       }
       touched.forEach(im => { im.instanceMatrix.needsUpdate = true; });
+    },
+
+    // фаза 9, часть C: отрывает часть ПРИКРЕПЛЁННЫХ осколков рядом с точкой
+    // контакта (anchor-local — сравниваем с их родным a.pos) и запускает их
+    // свободным телом с импульсом от направления удара + небольшим случайным
+    // разбросом (иначе все летели бы идеально параллельно). strength 0..1 —
+    // от main.js (скорость сближения центроидов), масштабирует и долю
+    // отрывающихся, и силу импульса разом. Никогда не трогает R()/RI()/pick()
+    // (см. physicsRng вверху файла) — детерминизм генерации не задет.
+    detachNear({ contactPointLocal, impulseDirWorld, strength, anchorMatrixWorld }){
+      if (!(strength > 0)) return;
+      const attached = anim.filter(a => !a.free);
+      if (!attached.length) return;
+
+      const withDist = attached
+        .map(a => ({ a, d: a.pos.distanceTo(contactPointLocal) }))
+        .sort((x,y) => x.d - y.d);
+      const n = Math.min(withDist.length, Math.round(withDist.length * DETACH_FRACTION * strength));
+
+      for (let i=0;i<n;i++){
+        const a = withDist[i].a;
+        a.free = true;
+        a.freeAge = 0;
+        a.worldPos = a.pos.clone().applyMatrix4(anchorMatrixWorld);
+        const jitter = new THREE.Vector3(
+          (physicsRng.R()-.5)*DETACH_JITTER,
+          (physicsRng.R()-.5)*DETACH_JITTER,
+          (physicsRng.R()-.5)*DETACH_JITTER,
+        );
+        a.vel = impulseDirWorld.clone().multiplyScalar(DETACH_IMPULSE_K * strength).add(jitter);
+      }
     },
 
     setOpacity(v){ fadeGroupMaterials(group, v); },

@@ -1,27 +1,34 @@
 const $ = id => document.getElementById(id);
 
-// значение auto-интервала — общее на обе панели (см. index.html: слайдер
-// живёт только в левой панели, фаза 9 п.5), но каждая панель держит СВОЙ
-// setInterval — читается заново на каждый setInterval(...), не замыкается
-// один раз при старте таймера.
-let autoInterval = 2000;
-
 // Одна панель — один вызов. suffix='' для левой/первой панели (id как есть:
 // #skin, #reroll, ...), suffix='2' для правой/второй (#skin2, #reroll2, ...,
 // см. index.html #ui2, фаза 9). Общие контролы (камера/микрофон/хромакей/
-// запись/auto-интервал/коллекция/2 faces) сюда не входят — один раз в
-// setupGlobalControls, панели их не дублируют.
+// запись/коллекция/2 faces) сюда не входят — один раз в setupGlobalControls,
+// панели их не дублируют. auto-тумблер и интервал — СВОИ на каждую панель
+// (часть B): у каждого лица независимый таймер и своё значение интервала,
+// не разделяемое с другой панелью.
 export function setupFacePanel(suffix, { onReroll, onAutoTick, onToggleSkin, onToggleShards, onToggleCrown,
                            onToggleEyes, onToggleBrows, onToggleMouth, onToggleFreeze,
                            onScale, onSkinExtension, onSkinWidth,
                            onDensity, onMouthReaction, onSave }){
   const id = base => $(base + suffix);
   let autoTimer = null;
+  let autoInterval = +id('autoInterval').value;
 
   id('reroll').onclick = () => onReroll();
   id('auto').onclick = e => {
     if(autoTimer){ clearInterval(autoTimer); autoTimer=null; e.target.classList.remove('on'); }
     else { autoTimer = setInterval(()=>onAutoTick(), autoInterval); e.target.classList.add('on'); }
+  };
+  id('autoInterval').oninput = e => {
+    autoInterval = +e.target.value;
+    id('autoIntervalVal').textContent = autoInterval + ' ms';
+    // подхватываем новый интервал сразу, не дожидаясь текущего тика —
+    // пересоздаём setInterval, а не просто меняем переменную для next run.
+    if (autoTimer){
+      clearInterval(autoTimer);
+      autoTimer = setInterval(()=>onAutoTick(), autoInterval);
+    }
   };
   id('skin').onclick   = e => { const on = onToggleSkin();   e.target.classList.toggle('on', on); };
   id('shards').onclick = e => { const on = onToggleShards(); e.target.classList.toggle('on', on); };
@@ -48,16 +55,10 @@ export function setupFacePanel(suffix, { onReroll, onAutoTick, onToggleSkin, onT
   };
 }
 
-// Общие контролы — камера/микрофон/хромакей/запись/коллекция/auto-интервал/
-// "2 faces" — живут только в левой панели, не дублируются (фаза 9 п.5).
+// Общие контролы — камера/микрофон/хромакей/запись/коллекция/"2 faces"/
+// "collide" — живут только в левой панели, не дублируются (фаза 9 п.5).
 // H/C — хоткеи на ОБЕ панели разом (класс .panel, не конкретный #ui/#ui2).
-export function setupGlobalControls({ onChroma, onOpenCollection, onToggleRecord, onShare, onToggleTwoFaces }){
-  autoInterval = +$('autoInterval').value;
-  $('autoInterval').oninput = e => {
-    autoInterval = +e.target.value;
-    $('autoIntervalVal').textContent = autoInterval + ' ms';
-  };
-
+export function setupGlobalControls({ onChroma, onOpenCollection, onToggleRecord, onShare, onToggleTwoFaces, onToggleCollide }){
   $('chroma').onclick = e => {
     const on = document.body.style.background !== 'rgb(0, 255, 0)';
     document.body.style.background = on ? '#00ff00' : 'var(--bg)';
@@ -69,6 +70,7 @@ export function setupGlobalControls({ onChroma, onOpenCollection, onToggleRecord
   $('record').onclick = () => onToggleRecord();
   $('share').onclick = () => onShare();
   $('twoFacesToggle').onchange = e => onToggleTwoFaces(e.target.checked);
+  $('collideToggle').onchange = e => onToggleCollide(e.target.checked);
 
   addEventListener('keydown', e => {
     // R — реролл только левой/первой панели (та же клавиша, что и раньше в
