@@ -15,17 +15,25 @@
   #cam, #gl { display:block; border-radius:2px; }
   #cam { transform: scaleX(-1); }
   #gl { position:absolute; inset:0; }
-  #ui { position:fixed; left:14px; top:14px; z-index:10; display:flex; flex-direction:column;
+  /* .panel — общий стиль обеих панелей (фаза 9: #ui — левое лицо, #ui2 —
+     правое). left/right — единственное, чем они отличаются по расположению. */
+  .panel { position:fixed; top:14px; z-index:10; display:flex; flex-direction:column;
         gap:8px; padding:12px; background:rgba(12,13,17,.82); border:1px solid #23252e;
         border-radius:6px; backdrop-filter: blur(8px); max-width:250px;
         max-height:100vh; overflow-y:auto; }
-  #ui.hidden { display:none; }
+  #ui { left:14px; }
+  #ui2 { right:14px; }
+  .panel.hidden { display:none; }
   /* компактный режим (клавиша C) - масштаб панели целиком (шрифт+отступы),
      zoom вместо transform:scale — тот реально переcчитывает scrollHeight для
      overflow-y:auto выше, transform его бы не тронул и скролл остался бы
      "полноразмерным" под визуально уменьшенным содержимым. Состояние живёт
-     только в классе на #ui — реролл/сид его не видят и не трогают. */
-  #ui.compact { zoom:0.7; }
+     только в классе панели — реролл/сид его не видят и не трогают. */
+  .panel.compact { zoom:0.7; }
+  /* правая панель скрыта целиком, пока тумблер "2 faces" выключен — отдельный
+     класс от .hidden (H): .hidden прячет ОБЕ панели разом временно, .off —
+     "этого лица сейчас нет", ими не должны друг друга перезаписывать. */
+  #ui2.off { display:none; }
   .row { display:flex; gap:6px; align-items:center; }
   button { background:#181a21; color:var(--fg); border:1px solid #2c2f3a; border-radius:4px;
            padding:6px 10px; font:inherit; cursor:pointer; }
@@ -94,9 +102,13 @@
   </div>
 </div>
 
-<div id="ui">
+<div id="ui" class="panel">
   <div class="lbl">camera</div>
   <select id="devices"></select>
+  <div class="row">
+    <label class="chk"><input id="twoFacesToggle" type="checkbox"> 2 faces</label>
+  </div>
+  <div class="lbl">left face</div>
   <div class="row">
     <button id="reroll">new (R)</button>
     <button id="auto">auto</button>
@@ -151,6 +163,35 @@
   </div>
 
   <div class="lbl">H — hide panel · C — compact</div>
+</div>
+
+<div id="ui2" class="panel off">
+  <div class="lbl">right face</div>
+  <div class="row">
+    <button id="reroll2">new</button>
+    <button id="auto2">auto</button>
+    <button id="freeze2">freeze</button>
+  </div>
+  <div class="row">
+    <button id="skin2">skin</button><button id="shards2">shards</button><button id="crown2">crown</button>
+  </div>
+  <div class="row">
+    <button id="eyes2">eyes</button><button id="brows2">brows</button><button id="mouth2">mouth</button>
+  </div>
+  <div class="lbl">shard density</div>
+  <input id="density2" type="range" min="0.3" max="2.0" step="0.05" value="1">
+  <div class="lbl">expression reaction</div>
+  <input id="mouthReaction2" type="range" min="0" max="3" step="0.1" value="1">
+  <div class="lbl">scale</div>
+  <input id="scale2" type="range" min="0.4" max="2.2" step="0.05" value="1">
+  <div class="lbl">skin extension</div>
+  <input id="skinExtension2" type="range" min="0" max="1.0" step="0.05" value="1">
+  <div class="lbl">skin width</div>
+  <input id="skinWidth2" type="range" min="0" max="1.0" step="0.05" value="1">
+
+  <div class="row">
+    <button id="save2">save</button>
+  </div>
 </div>
 
 <div id="galleryModal" class="modal-hidden">

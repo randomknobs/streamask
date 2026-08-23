@@ -1,14 +1,15 @@
 import * as THREE from 'three';
 import { reseed, seedFrom } from './rng.js';
 import { palette } from './palette.js';
-import { loadLandmarker, createFaceTracker, createBlendshapeSmoother, createLandmarkSmoother } from './tracking.js';
+import { loadLandmarker, createFaceTracker, createBlendshapeSmoother, createLandmarkSmoother,
+         toWorld, matchFaces } from './tracking.js';
 import * as skinLayer from './layers/skin.js';
 import * as shardsLayer from './layers/shards.js';
 import * as mouthLayer from './layers/mouth.js';
 import * as eyesLayer from './layers/eyes.js';
 import * as browsLayer from './layers/brows.js';
 import * as crownLayer from './layers/crown.js';
-import { setupUI } from './ui.js';
+import { setupFacePanel, setupGlobalControls } from './ui.js';
 import * as storage from './storage.js';
 import { createRecorder, dataUrlToBlobSync, extensionForMime } from './record.js';
 import { createAudioAnalyzer } from './audio.js';
@@ -19,7 +20,8 @@ import { createAudioAnalyzer } from './audio.js';
 // маску на последних валидных лендмарках FACE_HOLD_MS, и только если лицо не
 // вернулось за это время — плавно гасим все слои по opacity за FACE_FADE_MS
 // (не мгновенно). Обратное появление лица гасится тем же таймингом в другую
-// сторону, от той точки, на которой остановилось затухание.
+// сторону, от той точки, на которой остановилось затухание. Фаза 9: логика
+// не изменилась, просто теперь применяется НЕЗАВИСИМО к каждому лицу (rig).
 const FACE_HOLD_MS = 8000;
 const FACE_FADE_MS = 400;
 
@@ -27,7 +29,7 @@ const FACE_FADE_MS = 400;
 // Окно кратковременной инверсии кожи на удар низких (см. skin.js
 // setAudioReactivity/beatFlash) — main.js держит его открытым эти
 // миллисекунды после каждого зафиксированного удара, дальше beatFlash сам
-// падает в 0.
+// падает в 0. Один общий микрофон/анализатор на оба лица (фаза 9 п.5).
 const BEAT_FLASH_MS = 100;
 
 const $ = id => document.getElementById(id);
@@ -49,111 +51,211 @@ scene.add(new THREE.AmbientLight(0xffffff,1.1));
 const d1 = new THREE.DirectionalLight(0xffffff,1.4); d1.position.set(1,1,2); scene.add(d1);
 const d2 = new THREE.DirectionalLight(0x88aaff,.7); d2.position.set(-1.5,-.5,1); scene.add(d2);
 
-// анкер лица: локальные координаты, 1.0 = межзрачковое расстояние
-const anchor = new THREE.Group();
-anchor.matrixAutoUpdate = false;
-scene.add(anchor);
-
+// tracker — общий на оба лица: updateAnchor() пишет только в переданный ей
+// anchor и мутирует свои же tmp-векторы/матрицы (см. tracking.js), вызовы
+// друг за другом в одном кадре для двух разных анкеров безопасны — каждый
+// вызов полностью завершается прежде, чем начнётся следующий.
 const tracker = createFaceTracker();
-const blend = createBlendshapeSmoother();
-const lmSmoother = createLandmarkSmoother();
 const recorder = createRecorder({ video, glCanvas: canvas });
+const tmpCentroidVec = new THREE.Vector3(); // скретч для центроидов лиц при сопоставлении (см. loop())
 
-/* ────────────────────────── генератор маски ───────────────────── */
-let skin = null;
-let shards = null;
-let mouth = null;
-let eyes = null;
-let brows = null;
-let crown = null;
-let currentSeed = '';
-
-function generate(seedStr){
-  if(shards){ anchor.remove(shards.object3D); shards.dispose(); }
-  if(eyes){ anchor.remove(eyes.object3D); eyes.dispose(); }
-  if(brows){ anchor.remove(brows.object3D); brows.dispose(); }
-  if(crown){ anchor.remove(crown.object3D); crown.dispose(); }
-
-  currentSeed = seedStr || Math.random().toString(36).slice(2,9);
-  const seedNum = seedFrom(currentSeed);
-  reseed(seedNum);
-  // сид больше не дублируется в панели — живёт в хеше урла и в строке fps
-  // внизу (см. loop()).
-  location.hash = currentSeed;
-
-  const cols = palette();
-
-  shards = shardsLayer.create({ scene, palette: cols, params: { density: shardDensityOverride ?? 1 } });
-  anchor.add(shards.object3D);
-  shards.object3D.visible = showShards;
-
-  eyes = eyesLayer.create({ palette: cols, params: {}, seedNum });
-  anchor.add(eyes.object3D);
-
-  brows = browsLayer.create({ palette: cols, params: {} });
-  anchor.add(brows.object3D);
-
-  crown = crownLayer.create({ palette: cols, params: {} });
-  anchor.add(crown.object3D);
-  crown.object3D.visible = showCrown;
-
-  skin.applyPalette(cols);
-  mouth.applyPalette(cols);
+/* ────────────────────────── фаза 9: два лица ──────────────────────
+   rig — весь набор состояния ОДНОГО лица: анкер, сглаживатели, слои,
+   сид, оверрайды слайдеров, заморозка, статус удержания/затухания.
+   rig1 — левая панель (#ui), всегда активна. rig2 — правая (#ui2),
+   создаётся лениво при первом включении тумблера "2 faces" и дальше живёт
+   до конца сессии (выключение тумблера только прячет её, не уничтожает —
+   повторное включение не рероллит заново). */
+function createFaceRig(idSuffix){
+  const anchor = new THREE.Group();
+  anchor.matrixAutoUpdate = false;
+  anchor.visible = false;
+  scene.add(anchor);
+  return {
+    idSuffix,
+    anchor,
+    lmSmoother: createLandmarkSmoother(),
+    blend: createBlendshapeSmoother(),
+    skin: null, shards: null, mouth: null, eyes: null, brows: null, crown: null,
+    currentSeed: '',
+    userScale: 1,
+    showSkin: true, showShards: true, showCrown: true, showEyes: true, showBrows: true, showMouth: true,
+    // null = слайдер ещё не тронут, слой берёт сгенерированное из сида;
+    // как только пользователь двигает слайдер — абсолютное значение здесь,
+    // реролл (generateFace) его не трогает и не перезаписывает.
+    skinExtensionOverride: null, skinWidthOverride: null, shardDensityOverride: null,
+    // множитель на mouthEnergy — не оверрайд поверх сгенерированного и не
+    // часть сида, просто сила реакции на мимику, дефолт 1.
+    mouthReactionMul: 1,
+    // заморозка — останавливает ТОЛЬКО генеративную анимацию (шум кожи/рта,
+    // спин/пульс осколков) ЭТОГО лица, не трекинг и не реакцию на мимику.
+    frozen: false, freezeT: 0, t0: performance.now(),
+    mouthEnergy: 0, jawOpen: 0,
+    // удержание/затухание при потере лица — своё состояние на rig, полностью
+    // независимое от второго (одно лицо может быть потеряно/гаснуть, пока
+    // другое трекается нормально).
+    faceEverSeen: false, faceLostAt: null, fadeInStart: null, fadeInFrom: 1, maskOpacity: 1,
+    // центроид этого лица В МИРОВОМ пространстве на прошлом кадре — для
+    // сопоставления лиц между кадрами (см. matchFaces в tracking.js).
+    prevCentroid: null,
+    // rig1 активна всегда; rig2 — только пока включён тумблер "2 faces"
+    // (см. toggleTwoFaces). Неактивный rig игнорируется в loop() целиком —
+    // ни трекинг, ни рендер-состояние для него не трогаются.
+    active: true,
+  };
 }
 
-// пересобрать ТОЛЬКО осколки на текущем сиде с новым density, не трогая
-// остальные слои — безопасно, потому что shards.create() тратит одинаковое
-// число случайных чисел независимо от density (см. shards.js), так что
-// позиция в общем rnd после неё не меняется и crown/brows не поедут.
-function regenerateShardsOnly(){
-  if (!shards) return;
-  reseed(seedFrom(currentSeed));
+const rig1 = createFaceRig('');
+const rig2 = createFaceRig('2');
+rig2.active = false;
+let rig2Initialized = false;
+let panel2Controls = null; // {stopAuto()} — из setupFacePanel('2', ...), см. ui-секцию внизу
+
+function initFaceLayers(rig){
+  rig.skin = skinLayer.create({ scene, palette: [], params: {} });
+  // если пользователь уже трогал слайдер до того, как кожа успела
+  // создаться, применяем запомненное значение сейчас (override===null —
+  // кожа берёт сгенерированное из сида, см. skin.js).
+  if (rig.skinExtensionOverride !== null) rig.skin.setExtensionOverride(rig.skinExtensionOverride);
+  if (rig.skinWidthOverride !== null) rig.skin.setWidthExtensionOverride(rig.skinWidthOverride);
+  rig.mouth = mouthLayer.create({ scene, palette: [], params: {} });
+}
+
+function generateFace(rig, seedStr){
+  if(rig.shards){ rig.anchor.remove(rig.shards.object3D); rig.shards.dispose(); }
+  if(rig.eyes){ rig.anchor.remove(rig.eyes.object3D); rig.eyes.dispose(); }
+  if(rig.brows){ rig.anchor.remove(rig.brows.object3D); rig.brows.dispose(); }
+  if(rig.crown){ rig.anchor.remove(rig.crown.object3D); rig.crown.dispose(); }
+
+  rig.currentSeed = seedStr || Math.random().toString(36).slice(2,9);
+  const seedNum = seedFrom(rig.currentSeed);
+  reseed(seedNum);
+
   const cols = palette();
-  anchor.remove(shards.object3D);
-  shards.dispose();
-  shards = shardsLayer.create({ scene, palette: cols, params: { density: shardDensityOverride ?? 1 } });
-  anchor.add(shards.object3D);
-  shards.object3D.visible = showShards;
+
+  rig.shards = shardsLayer.create({ scene, palette: cols, params: { density: rig.shardDensityOverride ?? 1 } });
+  rig.anchor.add(rig.shards.object3D);
+  rig.shards.object3D.visible = rig.showShards;
+
+  rig.eyes = eyesLayer.create({ palette: cols, params: {}, seedNum });
+  rig.anchor.add(rig.eyes.object3D);
+
+  rig.brows = browsLayer.create({ palette: cols, params: {} });
+  rig.anchor.add(rig.brows.object3D);
+
+  rig.crown = crownLayer.create({ palette: cols, params: {} });
+  rig.anchor.add(rig.crown.object3D);
+  rig.crown.object3D.visible = rig.showCrown;
+
+  rig.skin.applyPalette(cols);
+  rig.mouth.applyPalette(cols);
+}
+
+// реролл (кнопка/auto) — генерирует новый случайный сид И обновляет
+// url hash. Прямой вызов generateFace (без reroll) используется там, где
+// сид уже известен заранее (recall, восстановление из hash при загрузке).
+function rerollFace(rig){
+  generateFace(rig, undefined);
+  updateUrlHash();
+}
+
+// url hash кодирует сиды ОБОИХ лиц через "~", только rig1 — если вторая
+// панель выключена (тот же формат, что и до фазы 9, для одиночных ссылок
+// полностью обратно совместим — просто один сид без разделителя).
+function updateUrlHash(){
+  location.hash = rig2.active ? `${rig1.currentSeed}~${rig2.currentSeed}` : rig1.currentSeed;
+}
+
+// пересобрать ТОЛЬКО осколки на текущем сиде этого лица с новым density, не
+// трогая остальные слои — безопасно, потому что shards.create() тратит
+// одинаковое число случайных чисел независимо от density (см. shards.js),
+// так что позиция в общем rnd после неё не меняется и crown/brows не поедут.
+function regenerateShardsOnly(rig){
+  if (!rig.shards) return;
+  reseed(seedFrom(rig.currentSeed));
+  const cols = palette();
+  rig.anchor.remove(rig.shards.object3D);
+  rig.shards.dispose();
+  rig.shards = shardsLayer.create({ scene, palette: cols, params: { density: rig.shardDensityOverride ?? 1 } });
+  rig.anchor.add(rig.shards.object3D);
+  rig.shards.object3D.visible = rig.showShards;
+}
+
+// "2 faces" — включает/выключает правую панель. seedForActivation задаётся
+// явно при восстановлении из сохранённой композиции/url hash — иначе (обычный
+// клик по тумблеру) лицо генерируется со случайным сидом, как обычный реролл.
+// Выключение НЕ уничтожает rig2 — второй набор слоёв остаётся жить (скрытым),
+// повторное включение не рероллит его заново.
+function toggleTwoFaces(on, seedForActivation){
+  if (on){
+    if (!rig2Initialized){
+      initFaceLayers(rig2);
+      generateFace(rig2, seedForActivation);
+      rig2Initialized = true;
+    } else if (seedForActivation){
+      generateFace(rig2, seedForActivation);
+    }
+    rig2.active = true;
+  } else {
+    rig2.active = false;
+    // иначе последний рендер до выключения тумблера останется висеть —
+    // per-frame скрытие/opacity ниже в loop() для неактивного rig не выполняется.
+    rig2.anchor.visible = false;
+    panel2Controls?.stopAuto();
+  }
+  $('ui2').classList.toggle('off', !on);
+  $('twoFacesToggle').checked = on;
 }
 
 /* ────────────────────────── фаза 5: сохранение/рекол ────────────── */
 // Собирает только РУЧНЫЕ оверрайды (не в сид) — всё остальное детерми-
-// нированно восстанавливается из seed при generate(). Пустые (null,
+// нированно восстанавливается из seed при generateFace(). Пустые (null,
 // нетронутые) слайдеры в объект не попадают — сравни с skin.js/shards.js,
 // где override===null означает "бери сгенерированное".
-function getOverrideParams(){
+function getOverrideParams(rig){
   const p = {};
-  if (skinExtensionOverride !== null) p.skinExtension = skinExtensionOverride;
-  if (skinWidthOverride !== null) p.skinWidth = skinWidthOverride;
-  if (shardDensityOverride !== null) p.density = shardDensityOverride;
+  if (rig.skinExtensionOverride !== null) p.skinExtension = rig.skinExtensionOverride;
+  if (rig.skinWidthOverride !== null) p.skinWidth = rig.skinWidthOverride;
+  if (rig.shardDensityOverride !== null) p.density = rig.shardDensityOverride;
   return p;
 }
 
 // Обратная операция — восстанавливает состояние оверрайдов ИЗ сохранённых
 // параметров (ключей может не быть — тогда конкретный слайдер возвращается
 // в null, "бери сгенерированное", а не остаётся от предыдущей маски).
-function applyOverrideParams(p){
-  skinExtensionOverride = p.skinExtension ?? null;
-  skinWidthOverride = p.skinWidth ?? null;
-  shardDensityOverride = p.density ?? null;
-  if (skin){
-    skin.setExtensionOverride(skinExtensionOverride);
-    skin.setWidthExtensionOverride(skinWidthOverride);
+function applyOverrideParams(rig, p){
+  rig.skinExtensionOverride = p.skinExtension ?? null;
+  rig.skinWidthOverride = p.skinWidth ?? null;
+  rig.shardDensityOverride = p.density ?? null;
+  if (rig.skin){
+    rig.skin.setExtensionOverride(rig.skinExtensionOverride);
+    rig.skin.setWidthExtensionOverride(rig.skinWidthOverride);
   }
-  // density применяется через generate() -> shards.create({params:{density}}),
+  // density применяется через generateFace() -> shards.create({params:{density}}),
   // отдельного вызова на существующий объект shards не требуется.
 
   // слайдеры визуально отражают то, что реально применилось; нетронутые в
   // сохранённой маске параметры не трогаем — их эффективное значение и так
   // не зависит от текущего положения бегунка (override===null).
-  if (p.skinExtension != null) $('skinExtension').value = p.skinExtension;
-  if (p.skinWidth != null) $('skinWidth').value = p.skinWidth;
-  if (p.density != null) $('density').value = p.density;
+  if (p.skinExtension != null) $('skinExtension'+rig.idSuffix).value = p.skinExtension;
+  if (p.skinWidth != null) $('skinWidth'+rig.idSuffix).value = p.skinWidth;
+  if (p.density != null) $('density'+rig.idSuffix).value = p.density;
 }
 
-function recall(entry){
-  applyOverrideParams(entry.params || {});
-  generate(entry.seed);
+// Фаза 9 п.6: сохраняется композиция ЦЕЛИКОМ — оба сида вместе (если вторая
+// панель активна), одной записью в коллекции. seed2/params2 отсутствуют у
+// одноличных сохранений (в т.ч. старых, из-до фазы 9) — recallAll() тогда
+// просто выключает вторую панель, ничего не восстанавливая для неё.
+function recallAll(entry){
+  applyOverrideParams(rig1, entry.params || {});
+  generateFace(rig1, entry.seed);
+  if (entry.seed2){
+    applyOverrideParams(rig2, entry.params2 || {});
+    toggleTwoFaces(true, entry.seed2);
+  } else {
+    toggleTwoFaces(false);
+  }
+  updateUrlHash();
 }
 
 // вызывается из loop() СРАЗУ после renderer.render(), пока буфер WebGL
@@ -162,6 +264,8 @@ function recall(entry){
 // поймать уже очищенный браузером буфер вместо текущего кадра.
 let pendingSave = false;
 function captureThumbnail(){
+  // читает уже скомпонованный канвас — если активны обе панели, миниатюра
+  // естественным образом содержит оба лица (общая сцена, общий рендер).
   const off = document.createElement('canvas');
   off.width = storage.STORAGE_THUMB_MAX_PX; off.height = storage.STORAGE_THUMB_MAX_PX;
   const octx = off.getContext('2d');
@@ -173,8 +277,15 @@ function captureThumbnail(){
 }
 
 function doSave(){
-  const entry = { seed: currentSeed, name: currentSeed, ts: Date.now(),
-                  thumb: captureThumbnail(), params: getOverrideParams() };
+  const entry = {
+    seed: rig1.currentSeed,
+    name: rig2.active ? `${rig1.currentSeed}+${rig2.currentSeed}` : rig1.currentSeed,
+    ts: Date.now(), thumb: captureThumbnail(), params: getOverrideParams(rig1),
+  };
+  if (rig2.active){
+    entry.seed2 = rig2.currentSeed;
+    entry.params2 = getOverrideParams(rig2);
+  }
   const res = storage.add(entry);
   if (!res.ok){
     if (res.reason === 'limit') alert(`Reached the limit of ${res.limit} masks (currently ${res.current}). Delete something to save a new one.`);
@@ -212,7 +323,7 @@ function renderGallery(){
     delBtn.onclick = e => { e.stopPropagation(); storage.remove(entry.ts); renderGallery(); };
 
     el.append(img, nameEl, delBtn);
-    el.onclick = () => { recall(entry); closeCollection(); };
+    el.onclick = () => { recallAll(entry); closeCollection(); };
     el.ondblclick = () => {
       const newName = prompt('New mask name:', entry.name);
       if (newName){ storage.rename(entry.ts, newName); renderGallery(); }
@@ -311,7 +422,9 @@ $('micToggle').onchange = async () => {
 /* ───────────────────────── фаза 7: реакция на звук ─────────────────
    AnalyserNode строится поверх того же общего потока (acquireMicStream) —
    пока тумблер audio выключен, analyzer.connect() ни разу не вызывается и
-   getUserMedia не запрашивается вовсе (см. audioToggle.onchange ниже). */
+   getUserMedia не запрашивается вовсе (см. audioToggle.onchange ниже).
+   Один общий анализатор на оба лица (фаза 9 п.5) — обе панели реагируют на
+   один и тот же микрофон, каждая своими слоями (см. applyAudioAndAnimate). */
 const audioAnalyzer = createAudioAnalyzer();
 let audioSensitivity = 1;
 let audioState = { low:0, mid:0, high:0, level:0, beat:false };
@@ -382,7 +495,7 @@ async function toggleRecording(){
       $('record').classList.remove('on');
       $('record').textContent = '● record (V)';
       $('recFormatNote').style.display = 'none';
-      downloadBlob(blob, `streamask-${currentSeed}-${Date.now()}.${extensionForMime(mime)}`);
+      downloadBlob(blob, `streamask-${rig1.currentSeed}-${Date.now()}.${extensionForMime(mime)}`);
       updateShareButtonLabel();
     },
     onWarnLong: () => alert('Recording has passed 10 minutes - consider stopping soon, long recordings use a lot of memory.'),
@@ -420,7 +533,7 @@ const SNAPSHOT_REFRESH_MS = 1000;
 function refreshLatestSnapshot(){
   const dataUrl = recorder.snapshotDataUrl({ transparent: $('transparentToggle').checked });
   const blob = dataUrlToBlobSync(dataUrl);
-  latestSnapshotFile = new File([blob], `streamask-${currentSeed}.png`, { type:'image/png' });
+  latestSnapshotFile = new File([blob], `streamask-${rig1.currentSeed}.png`, { type:'image/png' });
 }
 
 // canShare — проверяем ИМЕННО через canShare({files}), не по user-agent
@@ -444,7 +557,7 @@ function updateShareButtonLabel(){
 // асинхронного до share().
 function doShare(){
   const file = recorder.lastBlob
-    ? new File([recorder.lastBlob], `streamask-${currentSeed}.${extensionForMime(recorder.lastMime)}`,
+    ? new File([recorder.lastBlob], `streamask-${rig1.currentSeed}.${extensionForMime(recorder.lastMime)}`,
                 { type: recorder.lastMime || 'video/webm' })
     : latestSnapshotFile;
 
@@ -453,7 +566,7 @@ function doShare(){
     return;
   }
 
-  const shareText = `seed: ${currentSeed}\nhttps://randomknobs.github.io/streamask/#${currentSeed}`;
+  const shareText = `seed: ${rig1.currentSeed}\nhttps://randomknobs.github.io/streamask/#${rig1.currentSeed}`;
 
   if (navigator.canShare?.({ files:[file] })){
     navigator.share({ files:[file], title:'streamask', text:shareText }).catch(e => {
@@ -478,14 +591,7 @@ let landmarker = null;
 async function initMP(){
   statusEl.textContent = 'loading model…';
   landmarker = await loadLandmarker();
-  skin = skinLayer.create({ scene, palette: [], params: {} });
-  // если пользователь уже трогал слайдер до того, как кожа успела
-  // создаться (гейт разрешения камеры ещё не пройден) — применяем
-  // запомненное значение сейчас; если не трогал, ничего не вызываем и
-  // кожа берёт сгенерированное из сида (см. skin.js: override===null).
-  if (skinExtensionOverride !== null) skin.setExtensionOverride(skinExtensionOverride);
-  if (skinWidthOverride !== null) skin.setWidthExtensionOverride(skinWidthOverride);
-  mouth = mouthLayer.create({ scene, palette: [], params: {} });
+  initFaceLayers(rig1);
 }
 
 let currentStream = null;
@@ -534,46 +640,105 @@ function resize(){
 }
 addEventListener('resize', resize);
 
-/* ────────────────────────── состояние панели ──────────────────── */
-let userScale = 1;
-let showSkin = true, showShards = true, showCrown = true, showEyes = true, showBrows = true, showMouth = true;
-// null = слайдер ещё не тронут, слой берёт сгенерированное из сида;
-// как только пользователь двигает слайдер — абсолютное значение здесь,
-// реролл (generate()) его не трогает и не перезаписывает.
-let skinExtensionOverride = null, skinWidthOverride = null, shardDensityOverride = null;
-// множитель на mouthEnergy (единственный потребитель — shards.update, см.
-// loop()) — не оверрайд поверх сгенерированного и не часть сида, просто
-// сила реакции на мимику, дефолт 1.
-let mouthReactionMul = 1;
+function setLayersOpacity(rig, v){
+  if (rig.skin) rig.skin.setOpacity(v);
+  if (rig.mouth) rig.mouth.setOpacity(v);
+  if (rig.shards) rig.shards.setOpacity(v);
+  if (rig.eyes) rig.eyes.setOpacity(v);
+  if (rig.brows) rig.brows.setOpacity(v);
+  if (rig.crown) rig.crown.setOpacity(v);
+}
 
-// заморозка — останавливает ТОЛЬКО генеративную анимацию (шум кожи/рта,
-// спин/пульс осколков), не трекинг лица и не реакцию на мимику (блинки,
-// брови) — те продолжают отражать твоё текущее состояние. freezeT держит
-// t на момент заморозки; при снятии t0 сдвигается так, чтобы анимация
-// продолжилась без скачка, а не прыгнула вперёд на время паузы.
-let frozen = false, freezeT = 0;
+// Обрабатывает ОДИН найденный в этом кадре raw-face для конкретного rig —
+// сглаживание лендмарков, анкер, геометрия слоёв, блендшейпы. Идентична
+// логике до фазы 9, просто читает/пишет rig.* вместо глобальных переменных.
+function processFaceFrame(rig, lmsRaw, blendCategories, now){
+  if (rig.faceLostAt !== null){
+    // лицо вернулось — сброс сглаживания лендмарков (маска садится на
+    // место сразу, без "подползания" за несколько кадров) и плавный
+    // fade-in С ТОЙ ТОЧКИ, на которой остановилось затухание, а не с 0.
+    rig.lmSmoother.reset();
+    rig.fadeInStart = now;
+    rig.fadeInFrom = rig.maskOpacity;
+    rig.faceLostAt = null;
+  }
+  rig.faceEverSeen = true;
+
+  // сглаживаем лендмарки ОДИН раз здесь — все слои ниже (анкер, кожа, рот,
+  // глаза, брови) ЭТОГО лица читают этот же массив, лаг между слоями из-за
+  // разных источников/степеней сглаживания физически невозможен.
+  const lms = rig.lmSmoother.update(lmsRaw);
+  tracker.updateAnchor(lms, aspect, rig.anchor, rig.userScale);
+  // eyes.js пересчитывает позиции в anchor-local через matrixWorld этим же
+  // кадром — без принудительного пересчёта тут читал бы матрицу с прошлого
+  // кадра (three обновляет её лениво, внутри renderer.render).
+  rig.anchor.updateMatrixWorld(true);
+  if(rig.showSkin) rig.skin.updateGeometry(lms, aspect);
+  if(rig.mouth) rig.mouth.updateGeometry(lms, aspect);
+
+  const bs = rig.blend.update(blendCategories);
+  rig.jawOpen = bs.jawOpen || 0;
+  // жевание — это не только jawOpen: боковое движение челюсти/губ бьёт
+  // в mouthLeft/mouthRight и jawLeft/jawRight.
+  rig.mouthEnergy = rig.jawOpen*.5 + (bs.mouthFunnel||0)*.15 + (bs.mouthPucker||0)*.1
+    + ((bs.mouthLeft||0)+(bs.mouthRight||0))*.15
+    + ((bs.jawLeft||0)+(bs.jawRight||0))*.15;
+  if(rig.eyes) rig.eyes.updateGeometry(lms, aspect, rig.anchor, bs.eyeBlinkRight||0, bs.eyeBlinkLeft||0, rig.jawOpen);
+  if(rig.brows){
+    rig.brows.updateGeometry(lms, aspect, rig.anchor);
+    rig.brows.update(bs.browDownLeft||0, bs.browDownRight||0);
+  }
+}
+
+// видимость слоёв (тумблеры + был ли хоть раз найден) и opacity удержания/
+// затухания — каждый кадр безусловно, независимо от того, найдено ли лицо
+// СЕЙЧАС (статус трекинга выражается через opacity, не через мгновенное
+// скрытие, см. FACE_HOLD_MS/FACE_FADE_MS вверху файла).
+function updateFaceVisibilityAndOpacity(rig, now){
+  rig.anchor.visible = rig.faceEverSeen;
+  if(rig.skin) rig.skin.object3D.visible = rig.showSkin;
+  if(rig.mouth) rig.mouth.object3D.visible = rig.showMouth;
+  if(rig.shards) rig.shards.object3D.visible = rig.showShards;
+  if(rig.crown) rig.crown.object3D.visible = rig.showCrown;
+  if(rig.eyes) rig.eyes.object3D.visible = rig.showEyes;
+  if(rig.brows) rig.brows.object3D.visible = rig.showBrows;
+
+  // opacity считается от wall-clock (now), не от кадров видео — иначе
+  // затухание/проявление шло бы рывками по частоте камеры (~30) вместо
+  // плавных FACE_FADE_MS=400 по герцовке экрана.
+  if (rig.faceLostAt !== null){
+    const missingFor = now - rig.faceLostAt;
+    rig.maskOpacity = missingFor <= FACE_HOLD_MS ? 1
+      : 1 - Math.min(1, (missingFor - FACE_HOLD_MS) / FACE_FADE_MS);
+  } else if (rig.fadeInStart !== null){
+    const t = Math.min(1, (now - rig.fadeInStart) / FACE_FADE_MS);
+    rig.maskOpacity = THREE.MathUtils.lerp(rig.fadeInFrom, 1, t);
+    if (t >= 1) rig.fadeInStart = null;
+  } else {
+    rig.maskOpacity = 1;
+  }
+  if (rig.faceEverSeen) setLayersOpacity(rig, rig.maskOpacity);
+}
+
+// звук — вне блока frozen, та же категория, что реакция на мимику/блинки
+// (живой внешний вход), не генеративная анимация. audioState/beatFlash —
+// общие на оба лица (один микрофон, см. audioAnalyzer выше), каждый rig
+// применяет их к своим же слоям.
+function applyAudioAndAnimate(rig, now, beatFlash){
+  if (!rig.skin) return;
+  rig.skin.setAudioReactivity({ mid: audioState.mid, high: audioState.high, beatFlash });
+  if (rig.mouth) rig.mouth.setAudioHigh(audioState.high);
+
+  if (!rig.frozen){
+    const t = (now - rig.t0)/1000;
+    rig.skin.setTime(t);
+    if(rig.mouth) rig.mouth.setFrame(t, rig.jawOpen);
+    if(rig.shards) rig.shards.update({ t, mouthEnergy: rig.mouthEnergy * rig.mouthReactionMul, audioLow: audioState.low });
+  }
+}
 
 /* ────────────────────────── loop ──────────────────────────────── */
-let lastTs = -1, t0 = performance.now(), frames = 0, fps = 0, fpsT = performance.now();
-let mouthEnergy = 0, jawOpen = 0;
-
-// удержание/затухание при потере лица (см. константы FACE_HOLD_MS/
-// FACE_FADE_MS вверху файла) — faceEverSeen отдельно от этого: до первого
-// найденного лица маску всё ещё показывать нечего (лендмарки ни разу не
-// приходили, буферы геометрии в дефолтном состоянии).
-let faceEverSeen = false;
-let faceLostAt = null;         // performance.now() момента потери, null пока лицо трекается
-let fadeInStart = null, fadeInFrom = 1; // плавный возврат из состояния затухания
-let maskOpacity = 1;
-
-function setLayersOpacity(v){
-  if (skin) skin.setOpacity(v);
-  if (mouth) mouth.setOpacity(v);
-  if (shards) shards.setOpacity(v);
-  if (eyes) eyes.setOpacity(v);
-  if (brows) brows.setOpacity(v);
-  if (crown) crown.setOpacity(v);
-}
+let lastTs = -1, frames = 0, fps = 0, fpsT = performance.now();
 
 function loop(){
   requestAnimationFrame(loop);
@@ -583,101 +748,51 @@ function loop(){
   if(video.currentTime !== lastTs){
     lastTs = video.currentTime;
     const res = landmarker.detectForVideo(video, now);
-    const faceFound = !!(res.faceLandmarks && res.faceLandmarks.length);
+    const rawFaces = res.faceLandmarks || [];
+    const rawBlend = res.faceBlendshapes || [];
 
-    if (faceFound){
-      if (faceLostAt !== null){
-        // лицо вернулось — сброс сглаживания лендмарков (маска садится на
-        // место сразу, без "подползания" за несколько кадров) и плавный
-        // fade-in С ТОЙ ТОЧКИ, на которой остановилось затухание, а не с 0.
-        lmSmoother.reset();
-        fadeInStart = now;
-        fadeInFrom = maskOpacity;
-        faceLostAt = null;
+    // фаза 9: сопоставление лиц по близости центроида (см. matchFaces в
+    // tracking.js) — MediaPipe не держит стабильный порядок в массиве.
+    // numSlots=1, пока вторая панель выключена: второе обнаруженное лицо
+    // (если есть) просто игнорируется целиком, как и до фазы 9.
+    const rigs = [rig1, rig2];
+    const numSlots = rig2.active ? 2 : 1;
+    const rawCentroids = rawFaces.map(lms => {
+      const v = toWorld(lms[1], aspect, tmpCentroidVec);
+      return { x: v.x, y: v.y };
+    });
+    const prevCentroids = rigs.slice(0, numSlots).map(r => r.prevCentroid);
+    const slots = matchFaces(rawCentroids, prevCentroids);
+
+    for (let i=0; i<numSlots; i++){
+      const rig = rigs[i];
+      const rawIdx = slots[i];
+      if (rawIdx !== -1){
+        rig.prevCentroid = rawCentroids[rawIdx];
+        processFaceFrame(rig, rawFaces[rawIdx], rawBlend[rawIdx]?.categories, now);
+      } else if (rig.faceEverSeen && rig.faceLostAt === null){
+        // лицо потеряно — НЕ трогаем геометрию/анкер: раз processFaceFrame
+        // не вызывается, все позиции остаются на последних валидных
+        // значениях сами по себе. Только отмечаем момент потери.
+        rig.faceLostAt = now;
       }
-      faceEverSeen = true;
-
-      // сглаживаем лендмарки ОДИН раз здесь — все слои ниже (анкер, кожа,
-      // рот, глаза, брови) читают этот же массив, лаг между слоями из-за
-      // разных источников/степеней сглаживания физически невозможен. Сила
-      // сглаживания больше не ручная — адаптивная, от скорости движения
-      // лендмарков (см. tracking.js).
-      const lms = lmSmoother.update(res.faceLandmarks[0]);
-      tracker.updateAnchor(lms, aspect, anchor, userScale);
-      // eyes.js пересчитывает позиции в anchor-local через matrixWorld этим
-      // же кадром — без принудительного пересчёта тут читал бы матрицу
-      // с прошлого кадра (three обновляет её лениво, внутри renderer.render).
-      anchor.updateMatrixWorld(true);
-      if(showSkin) skin.updateGeometry(lms, aspect);
-      if(mouth) mouth.updateGeometry(lms, aspect);
-
-      const bs = blend.update(res.faceBlendshapes?.[0]?.categories);
-      jawOpen = bs.jawOpen || 0;
-      // жевание — это не только jawOpen: боковое движение челюсти/губ бьёт
-      // в mouthLeft/mouthRight и jawLeft/jawRight, их не было в формуле и
-      // жевание почти не давало энергии, только открывание рта.
-      mouthEnergy = jawOpen*.5 + (bs.mouthFunnel||0)*.15 + (bs.mouthPucker||0)*.1
-        + ((bs.mouthLeft||0)+(bs.mouthRight||0))*.15
-        + ((bs.jawLeft||0)+(bs.jawRight||0))*.15;
-      if(eyes) eyes.updateGeometry(lms, aspect, anchor, bs.eyeBlinkRight||0, bs.eyeBlinkLeft||0, jawOpen);
-      if(brows){
-        brows.updateGeometry(lms, aspect, anchor);
-        brows.update(bs.browDownLeft||0, bs.browDownRight||0);
-      }
-    } else if (faceEverSeen && faceLostAt === null){
-      // лицо потеряно — НЕ трогаем геометрию/анкер: раз updateGeometry не
-      // вызывается, все позиции остаются на последних валидных значениях
-      // сами по себе. Только отмечаем момент потери для таймаута ниже.
-      faceLostAt = now;
     }
   }
 
-  // видимость слоёв — от пользовательских тумблеров и того, было ли лицо
-  // хоть раз найдено; статус ТЕКУЩЕГО трекинга выражается через opacity
-  // ниже, а не через скрытие, поэтому эти строки больше не внутри блока
-  // "лицо найдено в этом кадре" и выполняются каждый кадр безусловно.
-  anchor.visible = faceEverSeen;
-  if(skin) skin.object3D.visible = showSkin;
-  if(mouth) mouth.object3D.visible = showMouth;
-  if(shards) shards.object3D.visible = showShards;
-  if(crown) crown.object3D.visible = showCrown;
-  if(eyes) eyes.object3D.visible = showEyes;
-  if(brows) brows.object3D.visible = showBrows;
-
-  // opacity считается от wall-clock (now), не от кадров видео — иначе
-  // затухание/проявление шло бы рывками по частоте камеры (~30) вместо
-  // плавных FACE_FADE_MS=400 по герцовке экрана.
-  if (faceLostAt !== null){
-    const missingFor = now - faceLostAt;
-    maskOpacity = missingFor <= FACE_HOLD_MS ? 1
-      : 1 - Math.min(1, (missingFor - FACE_HOLD_MS) / FACE_FADE_MS);
-  } else if (fadeInStart !== null){
-    const t = Math.min(1, (now - fadeInStart) / FACE_FADE_MS);
-    maskOpacity = THREE.MathUtils.lerp(fadeInFrom, 1, t);
-    if (t >= 1) fadeInStart = null;
-  } else {
-    maskOpacity = 1;
-  }
-  if (faceEverSeen) setLayersOpacity(maskOpacity);
-
-  // фаза 7: звук — вне блока frozen, та же категория, что реакция на мимику/
-  // блинки (живой внешний вход), не генеративная анимация. Пока тумблер
-  // audio выключен или анализатор ещё не подключён, audioState нулевой и
-  // все реактивные множители ниже становятся no-op (audioSpeedMul=1 и т.д.).
+  // общий анализ звука — раз в кадр, не на лицо (одна дорожка микрофона на
+  // обе панели, фаза 7/9).
   audioState = audioAnalyzer.connected
     ? audioAnalyzer.update(audioSensitivity, now)
     : { low:0, mid:0, high:0, level:0, beat:false };
   if (audioState.beat) beatFlashUntil = now + BEAT_FLASH_MS;
   const beatFlash = now < beatFlashUntil ? 1 : 0;
-  if (skin) skin.setAudioReactivity({ mid: audioState.mid, high: audioState.high, beatFlash });
-  if (mouth) mouth.setAudioHigh(audioState.high);
   $('audioMeterFill').style.width = (audioState.level*100).toFixed(1) + '%';
 
-  if (!frozen){
-    const t = (now - t0)/1000;
-    skin.setTime(t);
-    if(mouth) mouth.setFrame(t, jawOpen);
-    if(shards) shards.update({ t, mouthEnergy: mouthEnergy * mouthReactionMul, audioLow: audioState.low });
+  updateFaceVisibilityAndOpacity(rig1, now);
+  applyAudioAndAnimate(rig1, now, beatFlash);
+  if (rig2.active){
+    updateFaceVisibilityAndOpacity(rig2, now);
+    applyAudioAndAnimate(rig2, now, beatFlash);
   }
 
   renderer.render(scene, camera);
@@ -694,37 +809,65 @@ function loop(){
 
   frames++;
   if(now - fpsT > 500){ fps = Math.round(frames*1000/(now-fpsT)); frames=0; fpsT=now;
-    statusEl.textContent = `${fps} fps · seed ${currentSeed}`; }
+    const seedLabel = rig2.active ? `${rig1.currentSeed} + ${rig2.currentSeed}` : rig1.currentSeed;
+    statusEl.textContent = `${fps} fps · seed ${seedLabel}`; }
 }
 
 /* ────────────────────────── ui ────────────────────────────────── */
-setupUI({
-  onReroll: () => generate(),
-  onAutoTick: () => generate(),
-  onToggleSkin: () => { showSkin = !showSkin; return showSkin; },
-  onToggleShards: () => { showShards = !showShards; return showShards; },
-  onToggleCrown: () => { showCrown = !showCrown; return showCrown; },
-  onToggleEyes: () => { showEyes = !showEyes; return showEyes; },
-  onToggleBrows: () => { showBrows = !showBrows; return showBrows; },
-  onToggleMouth: () => { showMouth = !showMouth; return showMouth; },
+setupFacePanel('', {
+  onReroll: () => rerollFace(rig1),
+  onAutoTick: () => rerollFace(rig1),
+  onToggleSkin: () => { rig1.showSkin = !rig1.showSkin; return rig1.showSkin; },
+  onToggleShards: () => { rig1.showShards = !rig1.showShards; return rig1.showShards; },
+  onToggleCrown: () => { rig1.showCrown = !rig1.showCrown; return rig1.showCrown; },
+  onToggleEyes: () => { rig1.showEyes = !rig1.showEyes; return rig1.showEyes; },
+  onToggleBrows: () => { rig1.showBrows = !rig1.showBrows; return rig1.showBrows; },
+  onToggleMouth: () => { rig1.showMouth = !rig1.showMouth; return rig1.showMouth; },
   onToggleFreeze: () => {
-    frozen = !frozen;
-    if (frozen) freezeT = (performance.now()-t0)/1000;
-    else t0 = performance.now() - freezeT*1000;
-    return frozen;
+    rig1.frozen = !rig1.frozen;
+    if (rig1.frozen) rig1.freezeT = (performance.now()-rig1.t0)/1000;
+    else rig1.t0 = performance.now() - rig1.freezeT*1000;
+    return rig1.frozen;
   },
-  onScale: v => userScale = v,
-  onSkinExtension: v => { skinExtensionOverride = v; if(skin) skin.setExtensionOverride(v); },
-  onSkinWidth: v => { skinWidthOverride = v; if(skin) skin.setWidthExtensionOverride(v); },
-  onDensity: v => { shardDensityOverride = v; regenerateShardsOnly(); },
-  onMouthReaction: v => { mouthReactionMul = v; },
+  onScale: v => rig1.userScale = v,
+  onSkinExtension: v => { rig1.skinExtensionOverride = v; if(rig1.skin) rig1.skin.setExtensionOverride(v); },
+  onSkinWidth: v => { rig1.skinWidthOverride = v; if(rig1.skin) rig1.skin.setWidthExtensionOverride(v); },
+  onDensity: v => { rig1.shardDensityOverride = v; regenerateShardsOnly(rig1); },
+  onMouthReaction: v => { rig1.mouthReactionMul = v; },
+  onSave: () => { pendingSave = true; },
+});
+
+panel2Controls = setupFacePanel('2', {
+  onReroll: () => rerollFace(rig2),
+  onAutoTick: () => rerollFace(rig2),
+  onToggleSkin: () => { rig2.showSkin = !rig2.showSkin; return rig2.showSkin; },
+  onToggleShards: () => { rig2.showShards = !rig2.showShards; return rig2.showShards; },
+  onToggleCrown: () => { rig2.showCrown = !rig2.showCrown; return rig2.showCrown; },
+  onToggleEyes: () => { rig2.showEyes = !rig2.showEyes; return rig2.showEyes; },
+  onToggleBrows: () => { rig2.showBrows = !rig2.showBrows; return rig2.showBrows; },
+  onToggleMouth: () => { rig2.showMouth = !rig2.showMouth; return rig2.showMouth; },
+  onToggleFreeze: () => {
+    rig2.frozen = !rig2.frozen;
+    if (rig2.frozen) rig2.freezeT = (performance.now()-rig2.t0)/1000;
+    else rig2.t0 = performance.now() - rig2.freezeT*1000;
+    return rig2.frozen;
+  },
+  onScale: v => rig2.userScale = v,
+  onSkinExtension: v => { rig2.skinExtensionOverride = v; if(rig2.skin) rig2.skin.setExtensionOverride(v); },
+  onSkinWidth: v => { rig2.skinWidthOverride = v; if(rig2.skin) rig2.skin.setWidthExtensionOverride(v); },
+  onDensity: v => { rig2.shardDensityOverride = v; regenerateShardsOnly(rig2); },
+  onMouthReaction: v => { rig2.mouthReactionMul = v; },
+  onSave: () => { pendingSave = true; },
+});
+
+setupGlobalControls({
   // visibility:hidden вместо display:none — видео остаётся в потоке разметки
   // (тот же размер занимает), не вызывает reflow #wrap/канваса при переключении.
   onChroma: on => { video.style.visibility = on ? 'hidden' : 'visible'; },
-  onSave: () => { pendingSave = true; },
   onOpenCollection: () => openCollection(),
   onToggleRecord: () => toggleRecording(),
   onShare: () => doShare(),
+  onToggleTwoFaces: on => { toggleTwoFaces(on); updateUrlHash(); },
 });
 
 $('galleryModalBackdrop').onclick = () => closeCollection();
@@ -756,7 +899,12 @@ async function start(deviceId){
     $('gate').classList.add('done');
     started = true;
     await initMP();
-    generate(location.hash.slice(1) || undefined);
+    // hash кодирует сиды обоих лиц через "~" (см. updateUrlHash) — старые
+    // одноличные ссылки (без "~") остаются полностью рабочими как есть.
+    const hashSeeds = (location.hash.slice(1) || '').split('~').filter(Boolean);
+    generateFace(rig1, hashSeeds[0] || undefined);
+    if (hashSeeds[1]) toggleTwoFaces(true, hashSeeds[1]);
+    updateUrlHash();
     renderGallery();
     updateShareButtonLabel();
     statusEl.textContent = 'ok';

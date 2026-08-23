@@ -37,6 +37,10 @@ const BLEND_MOTION_HIGH = 0.08;
 const BLEND_LERP_MIN = 0.15;
 const BLEND_LERP_MAX = 0.95;
 
+// фаза 9: numFaces:2 всегда — второе лицо в UI можно включить/выключить
+// тумблером (см. main.js), но сам landmarker всегда готов вернуть до двух
+// лиц; переключение тумблера не пересоздаёт модель, просто main.js либо
+// использует второй результат, либо игнорирует его (см. loop()).
 export async function loadLandmarker(){
   const fileset = await FilesetResolver.forVisionTasks(
     'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.12/wasm');
@@ -44,7 +48,7 @@ export async function loadLandmarker(){
     baseOptions:{ modelAssetPath:
       'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
       delegate:'GPU' },
-    runningMode:'VIDEO', numFaces:1, outputFaceBlendshapes:true
+    runningMode:'VIDEO', numFaces:2, outputFaceBlendshapes:true
   });
 }
 
@@ -116,6 +120,60 @@ export function createLandmarkSmoother(){
       return smoothed;
     }
   };
+}
+
+// фаза 9: сопоставление лиц между кадрами по близости центроида —
+// MediaPipe не гарантирует стабильный порядок в res.faceLandmarks (лицо,
+// бывшее индексом 0, на следующем кадре может прийти индексом 1). rawCentroids
+// — центроиды лиц В ЭТОМ кадре (порядок = как пришли от MediaPipe),
+// prevCentroids — центроиды слотов (слот 0 = левая панель, слот 1 = правая)
+// из ПРЕДЫДУЩЕГО кадра, null для слота, у которого ещё не было ни одного
+// найденного лица. Возвращает slots — массив длиной prevCentroids.length,
+// slots[i] = индекс в rawCentroids для слота i, или -1, если слоту в этом
+// кадре ничего не досталось.
+//
+// Жадное сопоставление по глобально минимальной дистанции: сортируем ВСЕ
+// пары (слот с известным prevCentroid × сырое лицо) по дистанции и разбираем
+// от ближайшей — для ≤2 слотов и ≤2 лиц (numFaces:2, см. loadLandmarker)
+// это даёт ТОЧНО оптимальное паросочетание, не просто локально жадное:
+// когда вариантов пар всего два (0↔0+1↔1 или 0↔1+1↔0), выбор более дешёвого
+// первого ребра однозначно определяет и второе. Слоты без prevCentroid
+// (первое появление, "холодный старт") и лица, не разобранные жадным шагом,
+// достаются по возрастанию world x — левее на экране = слот с меньшим
+// индексом, что и определяет "слот 0 = левая панель" на самом первом кадре.
+export function matchFaces(rawCentroids, prevCentroids){
+  const numSlots = prevCentroids.length;
+  const n = rawCentroids.length;
+  const slots = new Array(numSlots).fill(-1);
+  if (n === 0) return slots;
+
+  const pairs = [];
+  for (let s=0; s<numSlots; s++){
+    if (!prevCentroids[s]) continue;
+    for (let r=0; r<n; r++) pairs.push({ s, r, d: centroidDist(prevCentroids[s], rawCentroids[r]) });
+  }
+  pairs.sort((a,b) => a.d - b.d);
+  const usedSlots = new Set(), usedRaw = new Set();
+  for (const p of pairs){
+    if (usedSlots.has(p.s) || usedRaw.has(p.r)) continue;
+    slots[p.s] = p.r;
+    usedSlots.add(p.s); usedRaw.add(p.r);
+  }
+
+  const remainingRaw = [];
+  for (let r=0; r<n; r++) if (!usedRaw.has(r)) remainingRaw.push(r);
+  remainingRaw.sort((a,b) => rawCentroids[a].x - rawCentroids[b].x);
+  let ri = 0;
+  for (let s=0; s<numSlots; s++){
+    if (slots[s] !== -1) continue;
+    if (ri < remainingRaw.length) slots[s] = remainingRaw[ri++];
+  }
+  return slots;
+}
+
+function centroidDist(a, b){
+  const dx = a.x-b.x, dy = a.y-b.y;
+  return Math.sqrt(dx*dx + dy*dy);
 }
 
 // базис лица (позиция+ориентация+масштаб анкера). Лендмарки на входе уже
