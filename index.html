@@ -80,6 +80,42 @@
   @keyframes recblink { 0%,100% { opacity:1; } 50% { opacity:.25; } }
   #audioMeter { width:100%; height:4px; background:#1c1e26; border-radius:2px; overflow:hidden; }
   #audioMeterFill { height:100%; width:0%; background:var(--acc); }
+
+  /* ─── фаза 10: мобильный режим ────────────────────────────────────────
+     body.mobile выставляется из JS (ui.js/responsive.js) по ширине ЛИБО
+     тач-вводу, не по user-agent — см. responsive.js. #mobileTopBar
+     (хамбургер + табы лиц + реролл/заморозка) и body.mobile — единственные
+     вещи здесь, которые reagируют на этот класс; всё остальное на
+     десктопе выглядит так же, как раньше. */
+  #mobileTopBar { display:none; position:fixed; z-index:20; top:14px; left:14px; right:14px;
+                  align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  body.mobile #mobileTopBar { display:flex; }
+  #menuToggle { width:44px; height:44px; min-height:44px; border-radius:50%; padding:0;
+                font-size:18px; flex:none; display:flex; align-items:center; justify-content:center; }
+  #faceTabs { display:none; gap:6px; }
+  body.mobile.two-faces #faceTabs { display:flex; }
+  #mobileQuickBar { display:flex; gap:8px; }
+
+  /* п.4: на мобильном при двух лицах панели показываются по одной (таб),
+     не рядом — на десктопе .tab-inactive ни на что не влияет, обе панели
+     остаются side-by-side как и были. */
+  body.mobile.two-faces .panel.tab-inactive { display:none; }
+
+  /* п.1: панель — на всю ширину снизу, не плавающий угловой блок; крупные
+     тач-цели (высота тапа не меньше 44px) по всей панели. */
+  body.mobile .panel { left:0; right:0; top:auto; bottom:0; width:100%; max-width:100%;
+                        max-height:60vh; border-radius:14px 14px 0 0;
+                        padding:16px 16px calc(16px + env(safe-area-inset-bottom)); }
+  body.mobile button, body.mobile select { min-height:44px; padding:10px 14px; font-size:15px; }
+  body.mobile input[type=range] { height:32px; }
+  body.mobile .row { gap:10px; }
+  body.mobile .lbl { font-size:12px; margin-top:2px; }
+  #mobileQuickBar button, #faceTabs button { min-height:44px; padding:0 14px; }
+  /* #status/#err обычно висят у нижнего края — на мобильном там теперь
+     панель (см. body.mobile .panel выше), перекрыла бы их когда открыта.
+     Уводим наверх, под #mobileTopBar (44px кнопка + 14px отступ). */
+  body.mobile #status { bottom:auto; top:64px; }
+  body.mobile #err { inset:64px 14px auto 14px; }
 </style>
 <script type="importmap">
 { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
@@ -99,6 +135,22 @@
        Works only over https or http://localhost.</p>
     <button id="allow">Enable camera</button>
     <div id="gateerr" style="color:#ff8080;font-size:12px"></div>
+  </div>
+</div>
+
+<!-- фаза 10: только на мобильном (body.mobile, см. responsive.js) - хамбургер
+     сворачивает/разворачивает панели (H недоступна без клавиатуры), табы
+     переключают между лицом 1/2 когда обе панели не влезают рядом, реролл/
+     заморозка — видные тач-кнопки вне сворачиваемой панели. -->
+<div id="mobileTopBar">
+  <button id="menuToggle" aria-label="toggle panel">☰</button>
+  <div id="faceTabs">
+    <button id="faceTab1">face 1</button>
+    <button id="faceTab2">face 2</button>
+  </div>
+  <div id="mobileQuickBar">
+    <button id="quickReroll">new</button>
+    <button id="quickFreeze">freeze</button>
   </div>
 </div>
 

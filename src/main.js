@@ -9,10 +9,11 @@ import * as mouthLayer from './layers/mouth.js';
 import * as eyesLayer from './layers/eyes.js';
 import * as browsLayer from './layers/brows.js';
 import * as crownLayer from './layers/crown.js';
-import { setupFacePanel, setupGlobalControls } from './ui.js';
+import { setupFacePanel, setupGlobalControls, setTwoFacesActive } from './ui.js';
 import * as storage from './storage.js';
 import { createRecorder, dataUrlToBlobSync, extensionForMime } from './record.js';
 import { createAudioAnalyzer } from './audio.js';
+import { isMobileDevice } from './responsive.js';
 
 // ─── удержание маски при потере трекинга лица (см. loop()) ────────────────
 // Поворот головы, рука перед камерой, резкое движение — detectForVideo
@@ -224,6 +225,7 @@ function toggleTwoFaces(on, seedForActivation){
   }
   $('ui2').classList.toggle('off', !on);
   $('twoFacesToggle').checked = on;
+  setTwoFacesActive(on); // фаза 10 п.4 — таб-бар/body.two-faces (см. ui.js)
 }
 
 /* ────────────────────────── фаза 5: сохранение/рекол ────────────── */
@@ -617,9 +619,20 @@ let currentStream = null;
 async function initCam(deviceId){
   statusEl.textContent = 'camera…';
   if(currentStream) currentStream.getTracks().forEach(t => t.stop());
-  const constraints = { audio:false, video:{ width:{ideal:1280}, height:{ideal:720} } };
+  // фаза 10: на мобильном просим кадр поменьше — MediaPipe тяжелее на
+  // телефонных GPU/CPU, а инференс масштабируется примерно с числом
+  // пикселей входа. 640×360 держит тот же аспект 16:9, что и 1280×720
+  // (не 640×480 — тот был бы уже 4:3, сменил бы форму кадра между
+  // мобильным и десктопом без причины). {ideal}, не жёсткое требование —
+  // браузер сам подберёт ближайшее, что реально поддерживает камера.
+  // Решается ОДИН раз при получении потока, не переоценивается на
+  // resize/поворот экрана — иначе пришлось бы пересоздавать getUserMedia
+  // на лету, что заметно дёрнуло бы картинку.
+  const mobile = isMobileDevice();
+  const constraints = { audio:false,
+    video:{ width:{ideal: mobile?640:1280}, height:{ideal: mobile?360:720} } };
   if(deviceId) constraints.video.deviceId = { exact: deviceId };
-  else constraints.video.facingMode = 'user';
+  else constraints.video.facingMode = 'user'; // фронталка по умолчанию — и на десктопе, и на телефоне
   currentStream = await navigator.mediaDevices.getUserMedia(constraints);
   video.srcObject = currentStream;
   await new Promise(r => video.onloadedmetadata = r);
