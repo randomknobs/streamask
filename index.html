@@ -81,6 +81,27 @@
   #audioMeter { width:100%; height:4px; background:#1c1e26; border-radius:2px; overflow:hidden; }
   #audioMeterFill { height:100%; width:0%; background:var(--acc); }
 
+  /* режим видеофайла (см. main.js, runFile) */
+  button:disabled, input:disabled { opacity:.45; cursor:default; }
+  #filePanel { position:fixed; z-index:9; top:50%; left:50%; transform:translate(-50%,-50%);
+               display:flex; flex-direction:column; gap:10px; padding:14px;
+               width:min(560px, calc(100vw - 28px)); max-height:92vh; overflow-y:auto;
+               background:rgba(12,13,17,.95); border:1px solid #23252e; border-radius:6px; }
+  #filePanel.off { display:none; }
+  #fileHead { justify-content:space-between; }
+  #fileName { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #filePreview { display:none; flex:none; align-self:center; max-width:100%; max-height:58vh; }
+  #filePanel.has-preview #filePreview { display:block; }
+  #fileProgress { flex:1; height:4px; background:#1c1e26; border-radius:2px; overflow:hidden; }
+  #fileProgressFill { height:100%; width:0%; background:var(--acc); }
+  #filePercent { min-width:4ch; text-align:right; font-size:11px; color:var(--dim); }
+  #fileMsg { font-size:12px; color:var(--dim); }
+  #fileMsg.error { color:#ff8080; }
+  #fileCancel, #fileDownload { display:none; }
+  #filePanel.running #fileCancel { display:block; }
+  #filePanel.running #fileStart, #filePanel.running #fileClose { display:none; }
+  #filePanel.has-result #fileDownload { display:block; color:var(--acc); padding:6px 4px; }
+
   /* ─── фаза 10: мобильный режим ────────────────────────────────────────
      body.mobile выставляется из JS (ui.js/responsive.js) по ширине ЛИБО
      тач-вводу, не по user-agent — см. responsive.js. #mobileTopBar
@@ -116,9 +137,15 @@
      Уводим наверх, под #mobileTopBar (44px кнопка + 14px отступ). */
   body.mobile #status { bottom:auto; top:64px; }
   body.mobile #err { inset:64px 14px auto 14px; }
+  /* над нижней панелью, под верхней строкой кнопок */
+  body.mobile #filePanel { z-index:15; top:70px; transform:translateX(-50%); max-height:calc(100vh - 90px); }
+  body.mobile #filePreview { max-height:30vh; }
 </style>
 <script type="importmap">
-{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "mediabunny": "https://cdn.jsdelivr.net/npm/mediabunny@1.66.8/dist/bundles/mediabunny.min.mjs"
+} }
 </script>
 </head>
 <body>
@@ -134,6 +161,7 @@
     <p>Click the button — your browser will show its own prompt, click "Allow" there.
        Works only over https or http://localhost.</p>
     <button id="allow">Enable camera</button>
+    <button id="gateLoadVideo">load video</button>
     <div id="gateerr" style="color:#ff8080;font-size:12px"></div>
   </div>
 </div>
@@ -161,6 +189,7 @@
     <label class="chk"><input id="twoFacesToggle" type="checkbox"> 2 faces</label>
     <label class="chk"><input id="collideToggle" type="checkbox"> collide</label>
   </div>
+  <div class="row"><button id="loadVideo">load video</button></div>
   <div class="lbl">left face</div>
   <div class="row">
     <button id="reroll">new (R)</button>
@@ -249,6 +278,22 @@
 
   <div class="row">
     <button id="save2">save</button>
+  </div>
+</div>
+
+<!-- режим видеофайла. Не перекрывает боковые панели: их тумблеры и слайдеры
+     действуют на маски в ролике, в том числе по ходу обработки. -->
+<input id="fileInput" type="file" accept="video/*,.mkv" hidden>
+<div id="filePanel" class="off">
+  <div class="row" id="fileHead"><span id="fileName"></span><button id="fileClose" aria-label="close">×</button></div>
+  <canvas id="filePreview"></canvas>
+  <div class="row"><div id="fileProgress"><div id="fileProgressFill"></div></div><span id="filePercent">0%</span></div>
+  <div id="fileMsg"></div>
+  <label class="chk"><input id="sameMask" type="checkbox"> same mask on all</label>
+  <div class="row">
+    <button id="fileStart">start</button>
+    <button id="fileCancel">cancel</button>
+    <a id="fileDownload">download mp4</a>
   </div>
 </div>
 

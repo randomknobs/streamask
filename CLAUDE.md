@@ -60,6 +60,7 @@ src/layers/*.js     слои: skin, shards, mouth, eyes, brows
 src/texture/*.js    паттерны, зоны лица, сборка шейдера
 src/storage.js      сохранение масок в localStorage
 src/record.js       запись видео через MediaRecorder
+src/videofile.js    обработка видеофайла: Mediabunny, маски на все лица, mp4
 src/ui.js           панель, хоткеи
 ```
 
