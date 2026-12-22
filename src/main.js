@@ -935,7 +935,6 @@ function createFileMaskHost({ sameMask }){
   const fileScene = new THREE.Scene();
   addLights(fileScene);
   const fileCamera = new THREE.OrthographicCamera(-1,1,1,-1,-10,10);
-  const v = new THREE.Vector3(), a = new THREE.Vector3();
   const seeds = [rig1.currentSeed];
   if (rig2.active) seeds.push(rig2.currentSeed);
 
@@ -990,13 +989,6 @@ function createFileMaskHost({ sameMask }){
     render(){
       if (renderer.getContext().isContextLost()) throw new Error('The graphics context was lost, try again or use a smaller video.');
       renderer.render(fileScene, fileCamera);
-    },
-    measureFace(lms){
-      const size = Math.max(
-        toWorld(lms[10], aspect, v).distanceTo(toWorld(lms[152], aspect, a)),
-        toWorld(lms[33], aspect, v).distanceTo(toWorld(lms[263], aspect, a)));
-      toWorld(lms[1], aspect, v);
-      return { x: v.x, y: v.y, size };
     },
     createRig(n){
       const rig = createFaceRig('', fileScene);

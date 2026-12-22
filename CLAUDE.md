@@ -33,6 +33,8 @@ python3 -m http.server 8000
 - three.js и `@mediapipe/tasks-vision` подключаются с jsdelivr, версии
   зафиксированы в importmap в `index.html`. Не обновлять их походя.
 - Никаких ассетов: текстур, моделей, шрифтов. Всё процедурно, в коде.
+  Единственное разрешённое исключение — `models/face_detection_yunet_2023mar.onnx`
+  (YuNet, 230 КБ), детектор мелких лиц для режима видеофайла.
 - Не переписывать на React или любой фреймворк.
 
 ## Главное правило: детерминизм
@@ -61,6 +63,8 @@ src/texture/*.js    паттерны, зоны лица, сборка шейде
 src/storage.js      сохранение масок в localStorage
 src/record.js       запись видео через MediaRecorder
 src/videofile.js    обработка видеофайла: Mediabunny, маски на все лица, mp4
+src/yunet.js        YuNet: тайлы, декодирование выходов, NMS (только режим файла)
+src/canonical.js    канонический меш по 5 точкам, если FaceLandmarker не сработал
 src/ui.js           панель, хоткеи
 ```
 
