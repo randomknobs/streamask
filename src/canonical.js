@@ -103,16 +103,48 @@ const BOX_CENTER_Y = -0.15;
 
 const DEPTH = 0.2; // рельеф почти убран: сбоку от него только лишние тени и пересечения
 
+// Мимика, сантиметры при blendshape = 1.
+const JAW_DROP = 3, JAW_SIDE = 0.8, MOUTH_SIDE = 0.7, SMILE_WIDE = 0.7, SMILE_UP = 0.7, PUCKER = 0.35;
+const MOUTH_Y = 4.34, MOUTH_HALF = 2.46; // уголки рта (61, 291)
+
+const smoothstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x-a)/(b-a))); return t*t*(3 - 2*t); };
+
+// Веса вершин: jaw — идёт за челюстью, lips — губы и кожа вокруг. Верхняя и
+// нижняя губа в модели сомкнуты, но нижняя вся лежит ниже линии уголков, по
+// ней рот и раскрывается; сами уголки остаются на месте.
+const WEIGHTS = POINTS.map(([x, y]) => {
+  const side = Math.abs(x);
+  const lower = y > MOUTH_Y + 0.02 ? Math.max(0, 1 - (side/MOUTH_HALF)**2) : 0;
+  return {
+    jaw: Math.max(lower, smoothstep(MOUTH_Y, 6.5, y)) * (1 - smoothstep(4.5, 7.5, side)),
+    lips: (1 - smoothstep(2.6, 4.5, side)) * (1 - smoothstep(1.2, 2.6, Math.abs(y - MOUTH_Y))),
+  };
+});
+
+function deform([x, y], { jaw, lips }, b){
+  const corner = Math.min(1, Math.abs(x)/MOUTH_HALF), dir = Math.sign(x);
+  // +x — левая сторона человека, половины улыбки относятся каждая к своей
+  const smile = x > 0 ? b.mouthSmileLeft : b.mouthSmileRight;
+  const pucker = Math.max(b.mouthPucker, b.mouthFunnel);
+  return [
+    x + jaw*JAW_SIDE*(b.jawLeft - b.jawRight)
+      + lips*(MOUTH_SIDE*(b.mouthLeft - b.mouthRight) + dir*corner*SMILE_WIDE*smile - x*PUCKER*pucker),
+    y + jaw*JAW_DROP*b.jawOpen - lips*corner*SMILE_UP*smile,
+  ];
+}
+
 // Лендмарки (478, нормализованные координаты кадра, как у FaceLandmarker) по
 // боксу лица. Только сдвиг, масштаб и roll: yaw и pitch по мелкому лицу — шум.
-export function placeCanonicalFace({ cx, cy, size, roll }, frameW, frameH){
+// blend — { jawOpen, ... } из facetracks.js; без него лицо нейтральное.
+export function placeCanonicalFace({ cx, cy, size, roll }, frameW, frameH, blend = null){
   const k = size / BOX_SIZE, cos = Math.cos(roll)*k, sin = Math.sin(roll)*k;
-  return POINTS.map(([x, y0, z]) => {
+  return POINTS.map((p, i) => {
+    const [x, y0] = blend ? deform(p, WEIGHTS[i], blend) : p;
     const y = y0 - BOX_CENTER_Y;
     return {
       x: (cx + cos*x - sin*y) / frameW,
       y: (cy + sin*x + cos*y) / frameH,
-      z: (z - NOSE_Z)*k*DEPTH / frameW,
+      z: (p[2] - NOSE_Z)*k*DEPTH / frameW,
     };
   });
 }

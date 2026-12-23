@@ -5,14 +5,21 @@
 
 export const YUNET_SIZE = 640; // вход модели фиксирован: [1, 3, 640, 640]
 const STRIDES = [8, 16, 32];
-const SCORE_MIN = 0.6;
+export const SCORE_NEW = 0.6;  // с такой уверенностью начинается новый трек
+export const SCORE_KEEP = 0.3; // а такой хватает, чтобы продолжить существующий (см. facetracks.js)
 const NMS_IOU = 0.3;
 const TOP_K = 5000;
 
 // Перекрытие тайлов. Лицо не больше него целиком попадает хотя бы в один тайл,
 // более крупные находит дополнительный проход по уменьшенному кадру.
 const TILE_OVERLAP = 160;
-const EDGE_PX = 2;
+// Поля вокруг кадра, чтобы находились лица, обрезанные краем. Уменьшенный
+// проход берёт поля целиком. В тайлах ищутся только лица до TILE_OVERLAP, им
+// хватает половины этого размера: видимое хотя бы наполовину лицо помещается
+// целиком, а лишние тайлы замедлили бы 1080p втрое.
+export const FRAME_PAD = 0.25;
+export const TILE_PAD = TILE_OVERLAP / 2;
+const EDGE_K = 0.05; // бокс ближе этого к границе тайла — лицо разрезано, доли размера
 // Из уменьшенного прохода берём только лица, которые тайл мог разрезать: мелкие
 // тайлы уже нашли точнее, а в уменьшенном кадре на них больше ложных.
 const SMALL_PASS_MIN = TILE_OVERLAP * 0.8;
@@ -48,7 +55,7 @@ const clamp01 = v => Math.min(1, Math.max(0, v));
 // outputs: { cls_8: Float32Array, ... }. Возвращает [{x, y, w, h, score, points}],
 // points — 5 точек [x, y]: правый глаз, левый глаз, нос, правый и левый угол
 // рта ("правый" — у человека, в кадре он слева).
-export function decode(outputs, scoreMin = SCORE_MIN){
+export function decode(outputs, scoreMin = SCORE_KEEP){
   const faces = [];
   for (const s of STRIDES){
     const cls = outputs['cls_'+s], obj = outputs['obj_'+s], box = outputs['bbox_'+s], kps = outputs['kps_'+s];
@@ -91,11 +98,13 @@ function toFrame(f, scale, dx, dy){
 // Лицо упёрлось во внутреннюю границу тайла, то есть разрезано: соседний тайл
 // или проход по целому кадру видит его полностью, а этот бокс дал бы вторую
 // маску на том же человеке.
+// Бокс ужимается до видимой части, поэтому до границы может чуть не доставать.
 function isCut(f, tile, w, h){
-  return (tile.x > 0 && f.x < EDGE_PX)
-      || (tile.y > 0 && f.y < EDGE_PX)
-      || (tile.x + YUNET_SIZE < w && f.x + f.w > YUNET_SIZE - EDGE_PX)
-      || (tile.y + YUNET_SIZE < h && f.y + f.h > YUNET_SIZE - EDGE_PX);
+  const m = Math.max(f.w, f.h) * EDGE_K;
+  return (tile.x > 0 && f.x < m)
+      || (tile.y > 0 && f.y < m)
+      || (tile.x + YUNET_SIZE < w && f.x + f.w > YUNET_SIZE - m)
+      || (tile.y + YUNET_SIZE < h && f.y + f.h > YUNET_SIZE - m);
 }
 
 export function createYunet(ort, session){
@@ -108,26 +117,31 @@ export function createYunet(ort, session){
   }
 
   return {
-    // full — весь кадр { rgba, w, h }; small — он же, уменьшенный до 640 по
-    // длинной стороне, или null, если кадр и так помещается в один тайл.
+    // full, small — кадр с полями: { rgba, w, h, pad: [x, y], scale }, где pad —
+    // поля в пикселях картинки, scale — пикселей кадра в её пикселе. full в
+    // исходном масштабе, small целиком помещается в 640 (или null, если и full
+    // помещается). Координаты лиц — в пикселях кадра, могут выходить за край.
     // beforeRun вызывается перед каждым запуском модели; false прерывает.
     async detect(full, small, beforeRun = async () => true){
-      const { rgba, w, h } = full;
+      const { rgba, w, h, pad } = full;
       const found = [];
       for (const tile of makeTiles(w, h)){
         if (!await beforeRun()) return [];
         for (const f of await run(rgba, w, h, tile.x, tile.y)){
-          if (!isCut(f, tile, w, h)) found.push(toFrame(f, 1, tile.x, tile.y));
+          // крупнее перекрытия — может быть куском лица, целым его даст small
+          if (small && Math.max(f.w, f.h) > TILE_OVERLAP) continue;
+          if (!isCut(f, tile, w, h)) found.push(toFrame(f, 1, tile.x - pad[0], tile.y - pad[1]));
         }
       }
       if (small){
         if (!await beforeRun()) return [];
-        const scale = w / small.w;
+        const k = small.scale;
         for (const f of await run(small.rgba, small.w, small.h, 0, 0)){
-          if (Math.max(f.w, f.h) * scale >= SMALL_PASS_MIN) found.push(toFrame(f, scale, 0, 0));
+          if (Math.max(f.w, f.h) * k >= SMALL_PASS_MIN) found.push(toFrame(f, k, -small.pad[0]*k, -small.pad[1]*k));
         }
       }
-      return nms(found);
+      const W = w - 2*pad[0], H = h - 2*pad[1];
+      return nms(found).filter(f => f.x < W && f.y < H && f.x + f.w > 0 && f.y + f.h > 0);
     },
     dispose(){ return session.release(); },
   };

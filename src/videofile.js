@@ -9,19 +9,27 @@
 // импортируются динамически: лайву они не нужны и весят много, а чистые
 // функции ниже можно проверять в node.
 //
-// Два прохода. Первый находит лица (YuNet) на всех кадрах и строит по ним
-// гладкие треки, второй рисует маски по готовым трекам и кодирует. Поэтому
+// Два прохода. Первый находит лица (YuNet) и их мимику (FaceLandmarker на
+// увеличенном кропе, из него только blendshapes) на всех кадрах и строит гладкие треки, второй рисует маски по готовым трекам и кодирует. Поэтому
 // сглаживание видит и будущее, и прошлое и маска не отстаёт.
 
-import { YUNET_SIZE, createYunet } from './yunet.js';
+import { YUNET_SIZE, FRAME_PAD, TILE_PAD, SCORE_NEW, createYunet } from './yunet.js';
 import { placeCanonicalFace } from './canonical.js';
-import { buildTracks, sampleTrack, frameSignature, signatureDiff } from './facetracks.js';
+import { estimateShift, toGray } from './motion.js';
+import { BLEND_KEYS, buildTracks, sampleTrack, frameSignature, signatureDiff } from './facetracks.js';
 import { maskRegion, faceRegion, meanLuma, finishLayer, createGain } from './masklayer.js';
 
+const MP_BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.12'; // та же версия и модель, что в tracking.js
+const MP_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
 const ORT_WASM = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.wasm'; // та же версия, что в importmap
 const YUNET_URL = new URL('../models/face_detection_yunet_2023mar.onnx', import.meta.url).href;
 
-const FIND_SHARE = 0.75; // доля первого прохода в общем прогрессе: поиск лиц дольше рендера
+const FIND_SHARE = 0.85; // доля первого прохода в общем прогрессе: поиск лиц дольше рендера
+const THUMB_SIZE = 320;               // копия кадра для склеек и движения камеры
+const CROP_MARGIN = 1.8;              // кроп для мимики, доли бокса
+const CROP_SIZES = [256, 512];        // мелкие увеличиваем до 256, крупные уменьшаем до 512
+const MAX_NOSE_OFFSET = 0.35;         // доли бокса, см. createBlendReader
+const MAX_BLEND_FACES = 12;           // на кадр, самые крупные: масок всё равно не больше 10
 const YIELD_EVERY_MS = 60; // как часто отдавать управление странице (cancel, превью, прогресс)
 
 /* ─────────────────────── ошибки ───────────────────────────────────── */
@@ -54,6 +62,36 @@ async function createFileDetector(){
   return createYunet(ort, session);
 }
 
+async function createFileLandmarker(){
+  const { FaceLandmarker, FilesetResolver } = await import(`${MP_BASE}/vision_bundle.mjs`);
+  const fileset = await FilesetResolver.forVisionTasks(`${MP_BASE}/wasm`);
+  return FaceLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: MP_MODEL, delegate: 'GPU' },
+    runningMode: 'IMAGE', numFaces: 1, outputFaceBlendshapes: true,
+  });
+}
+
+// Мимика лица по боксу YuNet: { jawOpen, ... } или null, если не сработало.
+function createBlendReader(landmarker, frame){
+  const crops = CROP_SIZES.map(size => createCpuCanvas(size, size));
+  return det => {
+    const box = Math.max(det.w, det.h), side = box*CROP_MARGIN;
+    const x = det.x + det.w/2 - side/2, y = det.y + det.h/2 - side/2;
+    const crop = side <= CROP_SIZES[0] ? crops[0] : crops[1], k = crop.w/side;
+    crop.ctx.fillRect(0, 0, crop.w, crop.h); // за краем кадра — чёрное
+    crop.ctx.drawImage(frame.canvas, -x*k, -y*k, frame.w*k, frame.h*k);
+    const res = landmarker.detect(crop.canvas);
+    const nose = res.faceLandmarks?.[0]?.[1], scores = res.faceBlendshapes?.[0]?.categories;
+    if (!nose || !scores) return null;
+    // в кроп попадает и соседняя голова; лендмарк нужен, только чтобы отличить её
+    const [nx, ny] = det.points[2];
+    if (Math.hypot(x + nose.x*side - nx, y + nose.y*side - ny) > MAX_NOSE_OFFSET*box) return null;
+    const blend = Object.fromEntries(BLEND_KEYS.map(key => [key, 0]));
+    for (const { categoryName, score } of scores) if (categoryName in blend) blend[categoryName] = score;
+    return blend;
+  };
+}
+
 // MessageChannel, а не setTimeout: таймеры в фоновой вкладке урезаются до
 // одного срабатывания в секунду, и обработка там почти встала бы.
 function yieldToPage(){
@@ -67,28 +105,62 @@ function yieldToPage(){
 // H.264 (4:2:0) требует чётных сторон
 const toEven = v => Math.max(2, Math.ceil(v / 2) * 2);
 
-// Первый проход: боксы лиц и отличие от предыдущего кадра для каждого кадра.
-async function findFaces({ sink, detector, W, H, start, duration, preview, keepGoing, onProgress }){
-  const full = createCpuCanvas(W, H);
+// Кадр с полями под вход детектора, см. createYunet().detect
+function createPadded(W, H, padX, padY, scale){
+  const pad = [Math.round(padX*scale), Math.round(padY*scale)];
+  const w = Math.max(1, Math.round(W*scale)), h = Math.max(1, Math.round(H*scale));
+  const c = createCpuCanvas(w + 2*pad[0], h + 2*pad[1]); // поля остаются чёрными
+  return source => {
+    c.ctx.drawImage(source, pad[0], pad[1], w, h);
+    return { ...c.pixels(), pad, scale: 1/scale };
+  };
+}
+
+// Фон без людей: лицо с запасом по бокам и всё, что под ним.
+function behindPeople(faces, W, H){
+  const boxes = faces.filter(f => f.score >= SCORE_NEW).map(f => {
+    const s = Math.max(f.w, f.h);
+    return { x0: (f.x - s*0.75)/W, x1: (f.x + f.w + s*0.75)/W, y0: (f.y - s*0.3)/H };
+  });
+  return (x, y) => boxes.some(b => x > b.x0 && x < b.x1 && y > b.y0);
+}
+
+// Первый проход: лица, мимика, движение фона и отличие от предыдущего кадра.
+async function findFaces({ sink, detector, landmarker, W, H, start, duration, preview, keepGoing, onProgress }){
+  const frame = createCpuCanvas(W, H);
+  const padFull = createPadded(W, H, TILE_PAD, TILE_PAD, 1);
   // уменьшенный кадр — для крупных лиц, не помещающихся в тайл
-  const k = Math.min(1, YUNET_SIZE / Math.max(W, H));
-  const small = createCpuCanvas(Math.max(1, Math.round(W*k)), Math.max(1, Math.round(H*k)));
+  const k = Math.min(1, YUNET_SIZE / (Math.max(W, H)*(1 + 2*FRAME_PAD) + 2));
+  const padSmall = Math.max(W, H) + 2*TILE_PAD > YUNET_SIZE ? createPadded(W, H, W*FRAME_PAD, H*FRAME_PAD, k) : null;
+  const tk = Math.min(1, THUMB_SIZE / Math.max(W, H));
+  const thumb = createCpuCanvas(Math.max(1, Math.round(W*tk)), Math.max(1, Math.round(H*tk)));
+  const readBlend = createBlendReader(landmarker, frame);
 
   const frames = [];
-  let signature = null;
+  let prev = null;
   for await (const { canvas, timestamp, duration: d } of sink.canvases(start)){
     if (!await keepGoing()) break;
-    full.ctx.drawImage(canvas, 0, 0, W, H);
-    preview.drawImage(full.canvas, 0, 0);
-    small.ctx.drawImage(full.canvas, 0, 0, small.w, small.h);
-    const smallPixels = small.pixels();
+    frame.ctx.drawImage(canvas, 0, 0, W, H);
+    preview.drawImage(frame.canvas, 0, 0);
+    thumb.ctx.drawImage(frame.canvas, 0, 0, thumb.w, thumb.h);
+    const thumbPixels = thumb.pixels();
+    const next = { signature: frameSignature(thumbPixels), gray: toGray(thumbPixels) };
 
-    const next = frameSignature(smallPixels);
-    const diff = signature ? signatureDiff(signature, next) : 0;
-    signature = next;
-    const faces = await detector.detect(full.pixels(), k < 1 ? smallPixels : null, keepGoing);
+    next.faces = await detector.detect(padFull(frame.canvas), padSmall?.(frame.canvas) ?? null, keepGoing);
+    const bySize = [...next.faces].sort((a, b) => Math.max(b.w, b.h) - Math.max(a.w, a.h));
+    for (const det of bySize.slice(0, MAX_BLEND_FACES)){
+      if (!await keepGoing()) break;
+      det.blend = readBlend(det);
+    }
+
+    const shift = prev ? estimateShift(prev.gray, next.gray, behindPeople(prev.faces, W, H)) : { x: 0, y: 0 };
     // первый кадр мог начаться до start: Conversion подрезает его так же
-    frames.push({ t: Math.max(start, timestamp), duration: d, faces, diff });
+    frames.push({
+      t: Math.max(start, timestamp), duration: d, faces: next.faces,
+      diff: prev ? signatureDiff(prev.signature, next.signature) : 0,
+      shift: { x: shift.x*W/thumb.w, y: shift.y*H/thumb.h },
+    });
+    prev = next;
     onProgress(Math.min(1, (timestamp - start) / Math.max(1e-3, duration)));
   }
   return frames;
@@ -120,12 +192,14 @@ function createPainter({ host, tracks, W, H }){
         .sort((a, b) => a.pose.size - b.pose.size); // крупные ближе к камере, рисуем последними
       for (const { track, pose } of faces){
         const region = maskRegion(pose, host.maxRadius, W, H), face = faceRegion(pose, W, H);
-        if (!region || !face) continue;
+        if (!region) continue;
         const mask = masks[track.rig] ??= { rig: host.createRig(track.rig), gain: createGain(), track: null };
         if (mask.track !== track){ mask.track = track; mask.gain.reset(); }
 
-        const pixels = host.renderFace(mask.rig, { lms: placeCanonicalFace(pose, W, H), pose, region, t });
-        const faceLuma = meanLuma(frame.ctx.getImageData(face.x, face.y, face.w, face.h).data);
+        const pixels = host.renderFace(mask.rig, {
+          lms: placeCanonicalFace(pose, W, H, pose.blend), neutral: placeCanonicalFace(pose, W, H), pose, region, t,
+        });
+        const faceLuma = face && meanLuma(frame.ctx.getImageData(face.x, face.y, face.w, face.h).data);
         const image = new ImageData(region.w, region.h);
         finishLayer(pixels, region, pose, maskLuma => mask.gain.update(faceLuma, maskLuma, t), image.data);
         layerCtx.putImageData(image, 0, 0);
@@ -148,7 +222,7 @@ export async function processVideoFile({ file, canvas, host, signal, onStage, on
   }
   const checkCanceled = () => { if (signal.aborted) throw new VideoFileCanceled(); };
 
-  let input = null, detector = null, conversion = null, painter = null;
+  let input = null, detector = null, landmarker = null, conversion = null, painter = null;
   let finished = false; // хук может ещё висеть на yield, когда execute() уже упал
   const onAbort = () => { conversion?.cancel().catch(() => {}); };
   signal.addEventListener('abort', onAbort);
@@ -217,19 +291,20 @@ export async function processVideoFile({ file, canvas, host, signal, onStage, on
     }
     if (!conversion.isValid) throw new VideoFileError('This file cannot be converted to mp4.');
 
-    onStage?.('loading face detector…');
+    onStage?.('loading face models…');
     detector = await createFileDetector();
+    landmarker = await createFileLandmarker();
     checkCanceled();
 
     onStage?.('step 1 of 2: finding faces…');
     const sink = new MB.CanvasSink(track, { width: W, height: H, fit: 'fill', poolSize: 2 });
     const frames = await findFaces({
-      sink, detector, W, H, start, preview: ctx, keepGoing,
+      sink, detector, landmarker, W, H, start, preview: ctx, keepGoing,
       duration: await track.computeDuration() - start,
       onProgress: p => onProgress?.(p*FIND_SHARE),
     });
     checkCanceled();
-    const tracks = buildTracks(frames);
+    const tracks = buildTracks(frames, { W, H, maxRadius: host.maxRadius });
 
     onStage?.('step 2 of 2: drawing masks…');
     host.begin(W, H);
@@ -252,6 +327,7 @@ export async function processVideoFile({ file, canvas, host, signal, onStage, on
     painter?.dispose();
     input?.dispose();
     host.end();
+    landmarker?.close();
     await detector?.dispose().catch(() => {});
   }
 }

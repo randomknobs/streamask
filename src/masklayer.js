@@ -21,6 +21,7 @@ export function maskRegion({ cx, cy, size }, maxRadius, W, H){
   return r.w > 0 && r.h > 0 ? r : null;
 }
 
+// Где мерить яркость лица. null — середина лица уже за краем кадра.
 export function faceRegion({ cx, cy, size }, W, H){
   const r = clipRect(cx, cy, size*LUMA_BOX, W, H);
   return r.w > 0 && r.h > 0 ? r : null;
@@ -66,7 +67,9 @@ export function createGain(){
   let value = null, last = 0;
   return {
     reset(){ value = null; },
+    // faceLuma === null — лица не видно, держим прежний коэффициент
     update(faceLuma, maskLuma, t){
+      if (faceLuma === null) return value ?? 1;
       const want = Math.min(GAIN_MAX, Math.max(GAIN_MIN, Math.pow((faceLuma + 1)/(maskLuma + 1), GAIN_STRENGTH)));
       value = value === null ? want : value + (want - value)*(1 - Math.exp(-Math.max(0, t - last)/GAIN_SMOOTH_S));
       last = t;

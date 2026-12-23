@@ -931,6 +931,10 @@ let fileRun = null;    // AbortController текущего прогона
 let fileBusy = false;  // рендерер отдан файлу, лайв-цикл стоит
 const SHARD_TICKS_PER_S = 60;
 
+// те же веса, что у лайва в processFaceFrame
+const mouthEnergyOf = b => b.jawOpen*.5 + b.mouthFunnel*.15 + b.mouthPucker*.1
+  + (b.mouthLeft + b.mouthRight)*.15 + (b.jawLeft + b.jawRight)*.15;
+
 function createFileMaskHost({ sameMask }){
   const fileCamera = new THREE.OrthographicCamera(-1,1,1,-1,-10,10);
   const seeds = [rig1.currentSeed];
@@ -942,18 +946,22 @@ function createFileMaskHost({ sameMask }){
   // обработки. Удлинение, ширина и плотность — из FILE_PRESET, не со слайдеров.
   function syncWithPanel(rig){
     for (const k of ['showSkin','showShards','showCrown','showEyes','showBrows','showMouth',
-                     'frozen','freezeT']) rig[k] = rig1[k];
+                     'mouthReactionMul','frozen','freezeT']) rig[k] = rig1[k];
     if (rig.userScale !== rig1.userScale){ rig.userScale = rig1.userScale; rig.fitted = false; }
   }
 
-  // Поза — только готовые лендмарки: без сглаживания лайва и без мимики.
-  function pose(rig, lms){
-    tracker.updateAnchor(lms, aspect, rig.anchor, rig.userScale);
+  // Поза и мимика — уже готовые, без сглаживания лайва. neutral — то же лицо без
+  // мимики: анкер строится и по подбородку, открытый рот качал бы всю маску.
+  function pose(rig, lms, neutral, b){
+    tracker.updateAnchor(neutral, aspect, rig.anchor, rig.userScale);
     flattenAnchor(rig.anchor);
     if (rig.showSkin) rig.skin.updateGeometry(lms, aspect);
     rig.mouth.updateGeometry(lms, aspect);
-    rig.eyes.updateGeometry(lms, aspect, rig.anchor, 0, 0, 0);
+    rig.jawOpen = b.jawOpen;
+    rig.mouthEnergy = mouthEnergyOf(b);
+    rig.eyes.updateGeometry(lms, aspect, rig.anchor, b.eyeBlinkRight, b.eyeBlinkLeft, b.jawOpen);
     rig.brows.updateGeometry(lms, aspect, rig.anchor);
+    rig.brows.update(b.browDownLeft, b.browDownRight);
   }
 
   // Время — только метка кадра. Осколки крутятся на фиксированный угол за
@@ -962,12 +970,12 @@ function createFileMaskHost({ sameMask }){
   function animate(rig, time){
     const t = rig.frozen ? rig.freezeT : time;
     rig.skin.setTime(t);
-    rig.mouth.setFrame(t, 0);
+    rig.mouth.setFrame(t, rig.jawOpen);
     const tick = Math.round(time * SHARD_TICKS_PER_S);
     const n = rig.lastTick === undefined ? 1 : Math.min(SHARD_TICKS_PER_S, tick - rig.lastTick);
     rig.lastTick = tick;
     if (rig.frozen) return;
-    for (let i=0; i<n; i++) rig.shards.update({ t });
+    for (let i=0; i<n; i++) rig.shards.update({ t, mouthEnergy: Math.min(FILE_PRESET.mouthEnergyMax, rig.mouthEnergy * rig.mouthReactionMul) });
   }
 
   return {
@@ -1004,11 +1012,11 @@ function createFileMaskHost({ sameMask }){
     },
     // Рисует одну маску и возвращает пиксели её области как есть из GL: снизу
     // вверх и зеркально по X. region — в координатах кадра.
-    renderFace(rig, { lms, pose: p, region, t }){
+    renderFace(rig, { lms, neutral, pose: p, region, t }){
       const gl = renderer.getContext();
       if (gl.isContextLost()) throw new Error('The graphics context was lost, try again or use a smaller video.');
       syncWithPanel(rig);
-      pose(rig, lms);
+      pose(rig, lms, neutral, p.blend);
       if (!rig.fitted){
         fitRig(rig, toWorld({ x: p.cx/W, y: p.cy/H, z: 0 }, aspect, center), p.size/H*2);
         rig.fitted = true;

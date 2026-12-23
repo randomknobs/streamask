@@ -8,6 +8,7 @@ export const FILE_PRESET = {
   shardScale: 0.7, crownScale: 0.7, // верхний предел, fitRig может уменьшить сильнее
   maxRadius: 1.6,                   // дальше от центра лица (в его размерах) маска не выходит
   anchorDepth: 0.15,
+  mouthEnergyMax: 1.1,              // от рта осколки растут и разлетаются, выше вышли бы за maxRadius
 };
 
 const PULSE_MAX = 1.18; // амплитуда пульсации осколков, см. update() в shards.js
