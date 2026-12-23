@@ -1,5 +1,5 @@
-// Канонический меш лица MediaPipe (468 вершин) и его посадка по пяти точкам
-// YuNet — запасной вариант, когда FaceLandmarker на кропе не сработал.
+// Канонический меш лица MediaPipe (468 вершин) и его посадка по боксу YuNet для
+// режима видеофайла.
 // Источник: mediapipe/modules/face_geometry/data/canonical_face_model.obj
 // (строки v). Сантиметры, y вверх, z к зрителю.
 const CANONICAL_XYZ = new Float32Array([
@@ -83,101 +83,36 @@ const CANONICAL_XYZ = new Float32Array([
   0.32,-1.608,6.509, 1.64,2.556,3.864, 1.256,2.467,4.204, 1.031,2.383,4.616, 4.253,2.772,3.315, 4.53,2.91,3.34,
 ]);
 
-// Те же оси, что у лендмарков: y вниз, z от зрителя. Ноль глубины — примерно
-// центр головы, как у MediaPipe.
-const DEPTH_ORIGIN = 4;
-const vertex = i => [CANONICAL_XYZ[i*3], -CANONICAL_XYZ[i*3+1], DEPTH_ORIGIN - CANONICAL_XYZ[i*3+2]];
-const mean = ids => ids.map(vertex).reduce((s, p) => s.map((c, k) => c + p[k]/ids.length), [0, 0, 0]);
-
-const EYE_R = mean([33, 133, 159, 145]), EYE_L = mean([263, 362, 386, 374]);
-// порядок точек YuNet: правый глаз, левый глаз, нос, правый и левый угол рта
-const ANCHORS = [EYE_R, EYE_L, vertex(1), vertex(61), vertex(291)];
+// Те же оси, что у лендмарков: y вниз, z от зрителя.
+const vertex = i => [CANONICAL_XYZ[i*3], -CANONICAL_XYZ[i*3+1], -CANONICAL_XYZ[i*3+2]];
+const NOSE_Z = vertex(1)[2];
+// Радужка — в плоскости кончика носа, самой передней: на сплющенном лице глаза
+// иначе тонули бы в коже.
+const iris = ids => [...ids.map(vertex).reduce((s, p) => [s[0] + p[0]/ids.length, s[1] + p[1]/ids.length], [0, 0]), NOSE_Z];
+const EYE_R = iris([33, 133, 159, 145]), EYE_L = iris([263, 362, 386, 374]);
 // 468 вершин + по 5 точек радужки на глаз (468..472 — правый, 473..477 — левый)
 const POINTS = [
   ...Array.from({ length: 468 }, (_, i) => vertex(i)),
   ...Array(5).fill(EYE_R), ...Array(5).fill(EYE_L),
 ];
 
-const MAX_ANGLE = 1.2;   // рад, предел yaw/pitch
-const ANGLE_PRIOR = 0.15; // притяжение yaw/pitch к нулю: пять точек плохо держат наклон
+// Чему в сантиметрах модели соответствует бокс YuNet: медианы по 36 лицам
+// тестового кадра (сторона бокса и высота его центра).
+const BOX_SIZE = 19;
+const BOX_CENTER_Y = -0.15;
 
-// p = [масштаб, yaw, pitch, roll, tx, ty]; слабая перспектива
-function transform([s, yaw, pitch, roll, tx, ty], [x, y, z]){
-  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
-  const cr = Math.cos(roll), sr = Math.sin(roll);
-  const x1 = cy*x + sy*z, z1 = -sy*x + cy*z;
-  const y2 = cp*y - sp*z1, z2 = sp*y + cp*z1;
-  return [s*(cr*x1 - sr*y2) + tx, s*(sr*x1 + cr*y2) + ty, s*z2];
-}
+const DEPTH = 0.2; // рельеф почти убран: сбоку от него только лишние тени и пересечения
 
-function solve(A, b){ // Гаусс с выбором ведущего
-  const n = b.length;
-  for (let i=0; i<n; i++){
-    let p = i;
-    for (let r=i+1; r<n; r++) if (Math.abs(A[r][i]) > Math.abs(A[p][i])) p = r;
-    [A[i], A[p]] = [A[p], A[i]]; [b[i], b[p]] = [b[p], b[i]];
-    for (let r=i+1; r<n; r++){
-      const k = A[r][i] / A[i][i];
-      for (let c=i; c<n; c++) A[r][c] -= k*A[i][c];
-      b[r] -= k*b[i];
-    }
-  }
-  for (let i=n-1; i>=0; i--){
-    for (let c=i+1; c<n; c++) b[i] -= A[i][c]*b[c];
-    b[i] /= A[i][i];
-  }
-  return b;
-}
-
-// Метод Левенберга — Марквардта по 6 параметрам позы. Невязки делим на
-// начальный масштаб, чтобы результат не зависел от размера лица в кадре.
-function fitPose(points){
-  const [re, le] = points;
-  const eyeDist = Math.max(1e-3, Math.hypot(le[0]-re[0], le[1]-re[1]));
-  const s0 = eyeDist / (EYE_L[0] - EYE_R[0]);
-  let p = [1, 0, 0, Math.atan2(le[1]-re[1], le[0]-re[0]), 0, 0];
-  const cx = points.reduce((s, q) => s + q[0]/5, 0), cy = points.reduce((s, q) => s + q[1]/5, 0);
-  const target = points.map(q => [(q[0]-cx)/s0, (q[1]-cy)/s0]);
-
-  const residuals = q => {
-    const r = [];
-    ANCHORS.forEach((a, i) => {
-      const t = transform(q, a);
-      r.push(t[0] - target[i][0], t[1] - target[i][1]);
-    });
-    r.push(q[1]*ANGLE_PRIOR, q[2]*ANGLE_PRIOR);
-    return r;
-  };
-  const cost = r => r.reduce((s, v) => s + v*v, 0);
-
-  let r = residuals(p), e = cost(r), lambda = 1e-2;
-  for (let it=0; it<30; it++){
-    const J = p.map((_, k) => {
-      const q = [...p]; q[k] += 1e-4;
-      return residuals(q).map((v, i) => (v - r[i]) / 1e-4);
-    });
-    const A = J.map((a, i) => J.map((b, j) => a.reduce((s, v, k) => s + v*b[k], 0) + (i === j ? lambda : 0)));
-    const step = solve(A, J.map(a => -a.reduce((s, v, k) => s + v*r[k], 0)));
-    const q = p.map((v, k) => v + step[k]);
-    q[0] = Math.max(.2, q[0]);
-    for (const k of [1, 2]) q[k] = Math.min(MAX_ANGLE, Math.max(-MAX_ANGLE, q[k]));
-    const rq = residuals(q), eq = cost(rq);
-    if (eq < e){
-      const done = e - eq < 1e-8;
-      p = q; r = rq; e = eq; lambda *= .3;
-      if (done) break;
-    } else lambda *= 5;
-  }
-  return [p[0]*s0, p[1], p[2], p[3], p[4]*s0 + cx, p[5]*s0 + cy];
-}
-
-// points — 5 точек YuNet в пикселях кадра; результат — 478 лендмарков в
-// нормализованных координатах кадра, как у FaceLandmarker (z делится на
-// ширину, в том же масштабе, что x).
-export function fitCanonicalFace(points, frameW, frameH){
-  const pose = fitPose(points);
-  return POINTS.map(v => {
-    const [x, y, z] = transform(pose, v);
-    return { x: x/frameW, y: y/frameH, z: z/frameW };
+// Лендмарки (478, нормализованные координаты кадра, как у FaceLandmarker) по
+// боксу лица. Только сдвиг, масштаб и roll: yaw и pitch по мелкому лицу — шум.
+export function placeCanonicalFace({ cx, cy, size, roll }, frameW, frameH){
+  const k = size / BOX_SIZE, cos = Math.cos(roll)*k, sin = Math.sin(roll)*k;
+  return POINTS.map(([x, y0, z]) => {
+    const y = y0 - BOX_CENTER_Y;
+    return {
+      x: (cx + cos*x - sin*y) / frameW,
+      y: (cy + sin*x + cos*y) / frameH,
+      z: (z - NOSE_Z)*k*DEPTH / frameW,
+    };
   });
 }

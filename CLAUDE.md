@@ -62,9 +62,12 @@ src/layers/*.js     слои: skin, shards, mouth, eyes, brows
 src/texture/*.js    паттерны, зоны лица, сборка шейдера
 src/storage.js      сохранение масок в localStorage
 src/record.js       запись видео через MediaRecorder
-src/videofile.js    обработка видеофайла: Mediabunny, маски на все лица, mp4
+src/videofile.js    обработка видеофайла в два прохода: поиск лиц, потом маски и mp4
+src/facetracks.js   треки лиц по боксам: склейки, пропуски, сглаживание (только режим файла)
+src/filemask.js     пресет и посадка масок в режиме файла
+src/masklayer.js    яркость и мягкие края слоя маски перед композитом
 src/yunet.js        YuNet: тайлы, декодирование выходов, NMS (только режим файла)
-src/canonical.js    канонический меш по 5 точкам, если FaceLandmarker не сработал
+src/canonical.js    канонический меш по боксу лица (только режим файла)
 src/ui.js           панель, хоткеи
 ```
 

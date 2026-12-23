@@ -14,8 +14,8 @@ import * as storage from './storage.js';
 import { createRecorder, dataUrlToBlobSync, extensionForMime } from './record.js';
 import { createAudioAnalyzer } from './audio.js';
 import { isMobileDevice } from './responsive.js';
-import { processVideoFile, createRelativeLandmarkSmoother, VideoFileError, VideoFileCanceled,
-         FILE_HOLD_MS, FILE_FADE_MS } from './videofile.js';
+import { processVideoFile, VideoFileError, VideoFileCanceled } from './videofile.js';
+import { FILE_PRESET, flattenAnchor, fitRig } from './filemask.js';
 
 // ─── удержание маски при потере трекинга лица (см. loop()) ────────────────
 // Поворот головы, рука перед камерой, резкое движение — detectForVideo
@@ -926,55 +926,58 @@ function loop(){
 
 /* ────────────────────────── видеофайл ─────────────────────────────
    Обработка — в videofile.js, здесь то, что ей нужно от масок и рендерера.
-   Своя сцена, камера и пул ригов: rig1/rig2 только читаются. */
+   Свои сцены, камера и риги: rig1/rig2 только читаются. */
 let fileRun = null;    // AbortController текущего прогона
 let fileBusy = false;  // рендерер отдан файлу, лайв-цикл стоит
 const SHARD_TICKS_PER_S = 60;
 
 function createFileMaskHost({ sameMask }){
-  const fileScene = new THREE.Scene();
-  addLights(fileScene);
   const fileCamera = new THREE.OrthographicCamera(-1,1,1,-1,-10,10);
   const seeds = [rig1.currentSeed];
   if (rig2.active) seeds.push(rig2.currentSeed);
+  const center = new THREE.Vector3();
+  let W = 0, H = 0, pixels = null;
 
-  // левая панель действует на все лица, в т.ч. если её крутят по ходу обработки
+  // Тумблеры и scale левой панели действуют на все лица, в т.ч. по ходу
+  // обработки. Удлинение, ширина и плотность — из FILE_PRESET, не со слайдеров.
   function syncWithPanel(rig){
     for (const k of ['showSkin','showShards','showCrown','showEyes','showBrows','showMouth',
-                     'userScale','mouthReactionMul','frozen','freezeT']) rig[k] = rig1[k];
-    if (rig.skinExtensionOverride !== rig1.skinExtensionOverride){
-      rig.skinExtensionOverride = rig1.skinExtensionOverride;
-      rig.skin?.setExtensionOverride(rig.skinExtensionOverride);
-    }
-    if (rig.skinWidthOverride !== rig1.skinWidthOverride){
-      rig.skinWidthOverride = rig1.skinWidthOverride;
-      rig.skin?.setWidthExtensionOverride(rig.skinWidthOverride);
-    }
-    if (rig.shardDensityOverride !== rig1.shardDensityOverride){
-      rig.shardDensityOverride = rig1.shardDensityOverride;
-      regenerateShardsOnly(rig); // no-op, пока осколков ещё нет
-    }
+                     'frozen','freezeT']) rig[k] = rig1[k];
+    if (rig.userScale !== rig1.userScale){ rig.userScale = rig1.userScale; rig.fitted = false; }
+  }
+
+  // Поза — только готовые лендмарки: без сглаживания лайва и без мимики.
+  function pose(rig, lms){
+    tracker.updateAnchor(lms, aspect, rig.anchor, rig.userScale);
+    flattenAnchor(rig.anchor);
+    if (rig.showSkin) rig.skin.updateGeometry(lms, aspect);
+    rig.mouth.updateGeometry(lms, aspect);
+    rig.eyes.updateGeometry(lms, aspect, rig.anchor, 0, 0, 0);
+    rig.brows.updateGeometry(lms, aspect, rig.anchor);
   }
 
   // Время — только метка кадра. Осколки крутятся на фиксированный угол за
   // вызов update(), а не за секунду (в лайве это ~60 вызовов в секунду),
   // поэтому вызываем столько раз, сколько тиков прошло между кадрами.
-  function animate(rig, now){
-    const t = (rig.frozen ? rig.freezeT*1000 : now) / 1000;
+  function animate(rig, time){
+    const t = rig.frozen ? rig.freezeT : time;
     rig.skin.setTime(t);
-    rig.mouth.setFrame(t, rig.jawOpen);
-    const tick = Math.round(now/1000 * SHARD_TICKS_PER_S);
+    rig.mouth.setFrame(t, 0);
+    const tick = Math.round(time * SHARD_TICKS_PER_S);
     const n = rig.lastTick === undefined ? 1 : Math.min(SHARD_TICKS_PER_S, tick - rig.lastTick);
     rig.lastTick = tick;
     if (rig.frozen) return;
-    for (let i=0; i<n; i++) rig.shards.update({ t, mouthEnergy: rig.mouthEnergy * rig.mouthReactionMul });
+    for (let i=0; i<n; i++) rig.shards.update({ t });
   }
 
   return {
+    maxRadius: FILE_PRESET.maxRadius,
     begin(w, h){
       fileBusy = true;
+      W = w; H = h;
       renderer.setPixelRatio(1);
       renderer.setSize(w, h, false);
+      renderer.setScissorTest(true);
       aspect = w/h;
       fileCamera.left = -aspect; fileCamera.right = aspect;
       fileCamera.updateProjectionMatrix();
@@ -983,37 +986,50 @@ function createFileMaskHost({ sameMask }){
     end(){
       if (!fileBusy) return;
       fileBusy = false;
+      renderer.setScissorTest(false);
       renderer.setPixelRatio(Math.min(devicePixelRatio,2));
       resize();
     },
-    render(){
-      if (renderer.getContext().isContextLost()) throw new Error('The graphics context was lost, try again or use a smaller video.');
-      renderer.render(fileScene, fileCamera);
-    },
+    // у каждой маски своя сцена: рисуем и читаем их по одной
     createRig(n){
-      const rig = createFaceRig('', fileScene);
-      rig.lmSmoother = createRelativeLandmarkSmoother();
-      syncWithPanel(rig);
+      const faceScene = new THREE.Scene();
+      addLights(faceScene);
+      const rig = createFaceRig('', faceScene);
+      rig.skinExtensionOverride = FILE_PRESET.skinExtension;
+      rig.skinWidthOverride = FILE_PRESET.skinWidth;
+      rig.shardDensityOverride = FILE_PRESET.density;
       initFaceLayers(rig);
       generateFace(rig, sameMask ? seeds[0] : seeds[n]); // дальше seeds — undefined, т.е. случайный
       return rig;
     },
-    updateRig(rig, face, now){
+    // Рисует одну маску и возвращает пиксели её области как есть из GL: снизу
+    // вверх и зеркально по X. region — в координатах кадра.
+    renderFace(rig, { lms, pose: p, region, t }){
+      const gl = renderer.getContext();
+      if (gl.isContextLost()) throw new Error('The graphics context was lost, try again or use a smaller video.');
       syncWithPanel(rig);
-      const wasLost = rig.faceLostAt !== null;
-      Object.assign(rig, updateFaceFoundState(rig, { found: !!face, enabled: true, now, holdMs: FILE_HOLD_MS }));
-      if (face) processFaceFrame(rig, face.lms, face.blend, wasLost);
-      Object.assign(rig, computeFaceOpacity(rig, { enabled: true, now, holdMs: FILE_HOLD_MS, fadeMs: FILE_FADE_MS }));
-      applyFaceRenderState(rig);
-      if (rig.maskOpacity <= 0){ // погасла полностью — не рисуем вовсе
-        rig.anchor.visible = rig.skin.object3D.visible = rig.mouth.object3D.visible = false;
+      pose(rig, lms);
+      if (!rig.fitted){
+        fitRig(rig, toWorld({ x: p.cx/W, y: p.cy/H, z: 0 }, aspect, center), p.size/H*2);
+        rig.fitted = true;
       }
-      animate(rig, now);
+      rig.faceEverSeen = true;
+      rig.maskOpacity = p.opacity;
+      applyFaceRenderState(rig);
+      animate(rig, t);
+
+      const x = W - region.x - region.w, y = H - region.y - region.h;
+      renderer.setScissor(x, y, region.w, region.h);
+      renderer.render(rig.scene, fileCamera);
+      const need = region.w*region.h*4;
+      if (!pixels || pixels.length < need) pixels = new Uint8Array(need);
+      gl.readPixels(x, y, region.w, region.h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      return pixels;
     },
     disposeRig(rig){
       for (const k of ['shards','eyes','brows','crown']) rig[k].dispose();
       rig.skin.dispose(); rig.mouth.dispose(); // сами убирают себя из сцены
-      fileScene.remove(rig.anchor);
+      rig.scene.remove(rig.anchor);
     },
   };
 }
@@ -1068,8 +1084,8 @@ async function runFile(){
   setFileRunning(true);
   setFileProgress(0);
   try {
-    const { blob, audioDropped } = await processVideoFile({
-      file, canvas: $('filePreview'), glCanvas: canvas, signal: run.signal,
+    const { blob, audioDropped, faceCount } = await processVideoFile({
+      file, canvas: $('filePreview'), signal: run.signal,
       host: createFileMaskHost({ sameMask: $('sameMask').checked }),
       onStage: text => setFileMessage(text),
       onProgress: p => { $('filePanel').classList.add('has-preview'); setFileProgress(p); },
@@ -1082,7 +1098,7 @@ async function runFile(){
     $('filePanel').classList.add('has-result');
     setFileMessage(audioDropped
       ? 'Done, but without sound: this browser cannot carry over the audio codec of this file.'
-      : 'Done.', audioDropped);
+      : faceCount ? 'Done.' : 'Done, but no faces were found.', audioDropped);
     link.click();
   } catch (err){
     if (err instanceof VideoFileCanceled) setFileMessage('Canceled.');
