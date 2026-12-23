@@ -2,12 +2,14 @@
 // кадре и мягкие края. На CPU и без ctx.filter, которого нет в Safari; работает
 // только с областью вокруг лица. Чистые функции, без DOM.
 
-const BLUR_K = 1/60;          // sigma в долях размера лица: 1 px на лицо 60 px
+const BLUR_K = 1/100;         // sigma размытия краёв в долях размера лица
+const BLUR_MAX = 0.6;         // потолок sigma в px: крупное лицо должно оставаться резким
 const LUMA_BOX = 0.4;         // полусторона области замера яркости, доли размера лица
 const GAIN_STRENGTH = 0.8;    // 1 — полностью сравнять яркость с лицом
 const GAIN_MIN = 0.35, GAIN_MAX = 1.6;
 const GAIN_SMOOTH_S = 0.3;    // иначе яркость мерцала бы вместе с узором
 
+const blurSigma = size => Math.min(BLUR_MAX, size*BLUR_K);
 const luma = (r, g, b) => 0.2126*r + 0.7152*g + 0.0722*b;
 
 function clipRect(cx, cy, half, W, H){
@@ -17,7 +19,7 @@ function clipRect(cx, cy, half, W, H){
 
 // Область кадра, куда может попасть маска. null — лицо целиком за кадром.
 export function maskRegion({ cx, cy, size }, maxRadius, W, H){
-  const r = clipRect(cx, cy, size*(maxRadius + 4*BLUR_K) + 2, W, H);
+  const r = clipRect(cx, cy, size*maxRadius + 4*blurSigma(size) + 2, W, H);
   return r.w > 0 && r.h > 0 ? r : null;
 }
 
@@ -98,7 +100,7 @@ export function finishLayer(pixels, region, pose, gainFor, out){
     }
   }
   const gain = alpha > 0 ? gainFor(lum*255/alpha) : 1;
-  buf = blurRGBA(buf, w, h, pose.size*BLUR_K);
+  buf = blurRGBA(buf, w, h, blurSigma(pose.size));
   for (let d=0; d<buf.length; d+=4){
     const a = buf[d+3];
     if (a < 0.5){ out[d] = out[d+1] = out[d+2] = out[d+3] = 0; continue; }
