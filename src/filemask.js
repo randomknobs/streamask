@@ -37,6 +37,54 @@ export function skinBackAmount(yaw){
   return 1 - THREE.MathUtils.smoothstep(Math.abs(THREE.MathUtils.radToDeg(yaw)), ...RING_FADE);
 }
 
+// Страховка: в проекции кожа обязана доставать до сторон бокса лица и закрывать
+// нос. Где не достаёт, раздвигаем её край наружу; середина лица с глазами и ртом
+// почти не двигается. Правит уже готовую геометрию слоя, сам слой о ней не знает.
+const COVER_MAX = 0.25;      // не дальше этого, доли размера лица: иначе вышла бы лопасть
+const NOSE_MARGIN = 0.03;    // запас кожи вокруг носа
+const NOSE_BAND = 0.16;      // полувысота участка, который выдвигается к носу
+const ramp = (from, to, x) => THREE.MathUtils.smoothstep((x - from)/(to - from), 0, 1);
+
+// Крайние x кожи на высоте y
+function rowExtent(pos, index, y){
+  let lo = Infinity, hi = -Infinity;
+  for (let i=0; i<index.length; i+=3) for (let e=0; e<3; e++){
+    const a = index[i+e]*3, b = index[i+(e+1)%3]*3;
+    if ((pos[a+1] < y) === (pos[b+1] < y)) continue;
+    const x = pos[a] + (pos[b] - pos[a])*(y - pos[a+1])/(pos[b+1] - pos[a+1]);
+    lo = Math.min(lo, x); hi = Math.max(hi, x);
+  }
+  return [lo, hi];
+}
+
+// box — { x0, x1, y0, y1 } и nose — { x, y }, center и size — лицо, всё в мировых
+// координатах слоя
+export function coverFace(geometry, { box, nose, center, size }){
+  const pos = geometry.attributes.position.array, max = size*COVER_MAX;
+  // сдвиг края edge наружу до target: растёт от середины лица к краю
+  const push = (axis, from, edge, target, weight) => {
+    const d = Math.sign(edge - from)*Math.min(max, (target - edge)*Math.sign(edge - from));
+    if (!(d*Math.sign(edge - from) > 0)) return;
+    for (let i=0; i<pos.length; i+=3) pos[i+axis] += d*ramp(from, edge, pos[i+axis])*(weight ? weight(pos[i+1]) : 1);
+  };
+  const extent = axis => {
+    let lo = Infinity, hi = -Infinity;
+    for (let i=axis; i<pos.length; i+=3){ lo = Math.min(lo, pos[i]); hi = Math.max(hi, pos[i]); }
+    return [lo, hi];
+  };
+  const [x0, x1] = extent(0), [y0, y1] = extent(1);
+  if (x0 < center.x && x1 > center.x){ push(0, center.x, x0, box.x0); push(0, center.x, x1, box.x1); }
+  if (y0 < center.y && y1 > center.y){ push(1, center.y, y0, box.y0); push(1, center.y, y1, box.y1); }
+
+  const [lo, hi] = rowExtent(pos, geometry.index.array, nose.y);
+  const middle = (lo + hi)/2, m = NOSE_MARGIN*size;
+  if (hi > lo){
+    const near = y => 1 - ramp(0, NOSE_BAND*size, Math.abs(y - nose.y));
+    push(0, middle, lo, nose.x - m, near); push(0, middle, hi, nose.x + m, near);
+  }
+  geometry.attributes.position.needsUpdate = true;
+}
+
 // Круги { x, y, r }, накрывающие объект в плоскости XY его собственной группы
 // (без её масштаба и позиции, но с поворотом). Осколки крутятся, поэтому берём
 // сферу вокруг каждого, у неподвижной короны — сами вершины.

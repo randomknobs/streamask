@@ -111,6 +111,7 @@ export const DEPTH = 0.2;
 
 /* ─────────────────────── поза по пяти точкам ──────────────────────── */
 // порядок точек YuNet: правый глаз, левый глаз, нос, правый и левый угол рта
+const EYE_SPAN = EYE_L[0] - EYE_R[0];
 const ANCHORS = [EYE_R, EYE_L, vertex(1), vertex(61), vertex(291)];
 const MAX_ANGLE = 1.2;    // рад, предел yaw/pitch
 const ANGLE_PRIOR = 0.15; // притяжение yaw/pitch к нулю: пять точек плохо держат наклон
@@ -147,23 +148,22 @@ function solve(A, b){ // Гаусс с выбором ведущего
   return b;
 }
 
-// Метод Левенберга — Марквардта по 6 параметрам позы. Невязки делим на
-// начальный масштаб, чтобы результат не зависел от размера лица в кадре.
-function fitPose(points){
-  const [re, le] = points;
-  const eyeDist = Math.max(1e-3, Math.hypot(le[0]-re[0], le[1]-re[1]));
-  const s0 = eyeDist / (EYE_L[0] - EYE_R[0]);
-  let p = [1, 0, 0, Math.atan2(le[1]-re[1], le[0]-re[0]), 0, 0];
-  const cx = points.reduce((s, q) => s + q[0]/5, 0), cy = points.reduce((s, q) => s + q[1]/5, 0);
+// Метод Левенберга — Марквардта по 6 параметрам позы: вершины модели anchors
+// ложатся на точки кадра points. Невязки делим на начальный масштаб s0, чтобы
+// результат не зависел от размера лица в кадре. start — [yaw, roll] начала.
+function solvePose(anchors, points, s0, [yaw0, roll0], prior, maxAngle){
+  let p = [1, yaw0, 0, roll0, 0, 0];
+  const n = points.length;
+  const cx = points.reduce((s, q) => s + q[0]/n, 0), cy = points.reduce((s, q) => s + q[1]/n, 0);
   const target = points.map(q => [(q[0]-cx)/s0, (q[1]-cy)/s0]);
 
   const residuals = q => {
     const r = [];
-    ANCHORS.forEach((a, i) => {
+    anchors.forEach((a, i) => {
       const t = project(q, a);
       r.push(t[0] - target[i][0], t[1] - target[i][1]);
     });
-    r.push(q[1]*ANGLE_PRIOR, q[2]*ANGLE_PRIOR);
+    r.push(q[1]*prior, q[2]*prior);
     return r;
   };
   const cost = r => r.reduce((s, v) => s + v*v, 0);
@@ -178,7 +178,7 @@ function fitPose(points){
     const step = solve(A, J.map(a => -a.reduce((s, v, k) => s + v*r[k], 0)));
     const q = p.map((v, k) => v + step[k]);
     q[0] = Math.max(.2, q[0]);
-    for (const k of [1, 2]) q[k] = Math.min(MAX_ANGLE, Math.max(-MAX_ANGLE, q[k]));
+    for (const k of [1, 2]) q[k] = Math.min(maxAngle, Math.max(-maxAngle, q[k]));
     const rq = residuals(q), eq = cost(rq);
     if (eq < e){
       const done = e - eq < 1e-8;
@@ -186,13 +186,52 @@ function fitPose(points){
       if (done) break;
     } else lambda *= 5;
   }
-  return [p[0]*s0, p[1], p[2], p[3], p[4]*s0 + cx, p[5]*s0 + cy];
+  return { pose: [p[0]*s0, p[1], p[2], p[3], p[4]*s0 + cx, p[5]*s0 + cy], cost: e };
 }
 
 // yaw и pitch (рад) по пяти точкам YuNet. Плюс у pitch — голова опущена.
 export function headAngles(points){
-  const [, yaw, pitch] = fitPose(points);
+  const [re, le] = points;
+  const eyeDist = Math.max(1e-3, Math.hypot(le[0]-re[0], le[1]-re[1]));
+  const { pose: [, yaw, pitch] } = solvePose(ANCHORS, points, eyeDist / EYE_SPAN,
+    [0, Math.atan2(le[1]-re[1], le[0]-re[0])], ANGLE_PRIOR, MAX_ANGLE);
   return { yaw, pitch };
+}
+
+const mid = (a, b) => [(a[0]+b[0])/2, (a[1]+b[1])/2];
+
+// yaw лица, повёрнутого почти в профиль. Пять точек сами по себе там уже не
+// держат масштаб (глаза сливаются), поэтому берём его из бокса: синус угла даёт
+// вынос носа вперёд от глаз и от центра бокса, косинус — расстояние между глазами.
+export function profileYaw([re, le, nose, mr, ml], { cx, cy, size }){
+  const k = size / BOX_SIZE, eyes = mid(re, le), mouth = mid(mr, ml);
+  const ux = mouth[0]-eyes[0], uy = mouth[1]-eyes[1], len = Math.max(1e-3, Math.hypot(ux, uy));
+  const across = (x, y) => (x*uy - y*ux) / len / k; // поперёк линии глаза — рот
+  const byEyes = across(nose[0]-eyes[0], nose[1]-eyes[1]) / (NOSE_Z - EYE_R[2]);
+  const byBox = across(nose[0]-cx, nose[1]-cy) / (NOSE_Z - BOX_CENTER_Z);
+  return Math.atan2((byEyes + byBox)/2, Math.max(0, across(le[0]-re[0], le[1]-re[1]) / EYE_SPAN));
+}
+
+// Крен головы в плоскости кадра по пяти точкам, когда yaw и pitch уже известны
+export function planeRoll(points, yaw, pitch){
+  const model = ANCHORS.map(a => rotate(yaw, pitch, a));
+  const c = i => model.reduce((s, q) => s + q[i]/5, 0), d = i => points.reduce((s, q) => s + q[i]/5, 0);
+  const [mx, my, px, py] = [c(0), c(1), d(0), d(1)];
+  let cos = 0, sin = 0;
+  model.forEach(([x, y], i) => {
+    const X = points[i][0]-px, Y = points[i][1]-py;
+    cos += (x-mx)*X + (y-my)*Y; sin += (x-mx)*Y - (y-my)*X;
+  });
+  return Math.atan2(sin, cos);
+}
+
+// На сколько линия глаз наклоняется в кадре сама, от yaw вместе с pitch
+export const eyeLineLean = (yaw, pitch) => Math.atan2(Math.sin(pitch)*Math.sin(yaw), Math.cos(yaw));
+
+// Где окажется кончик носа при такой посадке, px кадра
+export function noseAt({ cx, cy, size, roll, yaw, pitch }){
+  const k = size / BOX_SIZE, [x, y] = fromPivot(yaw, pitch, ...vertex(1));
+  return [cx + k*(Math.cos(roll)*x - Math.sin(roll)*y), cy + k*(Math.sin(roll)*x + Math.cos(roll)*y)];
 }
 
 /* ─────────────────────── меш по боксу ─────────────────────────────── */
@@ -227,16 +266,42 @@ function deform([x, y], { jaw, lips }, b){
   ];
 }
 
+/* ─────────────────────── поза по мешу FaceLandmarker ──────────────── */
+// Вершины, которые мимика не двигает
+const RIGID = [...Array(468).keys()].filter(i => WEIGHTS[i].jaw < 0.05 && WEIGHTS[i].lips < 0.05);
+const RIGID_POINTS = RIGID.map(i => POINTS[i]);
+const spread = pts => {
+  const c = i => pts.reduce((s, p) => s + p[i]/pts.length, 0), x = c(0), y = c(1);
+  return Math.sqrt(pts.reduce((s, p) => s + (p[0]-x)**2 + (p[1]-y)**2, 0) / pts.length);
+};
+const MESH_STARTS = [-1, 0, 1]; // yaw, рад: из анфас подгонка профиля может застрять
+
+// Поза по лендмаркам FaceLandmarker (px кадра), в тех же величинах, что принимает
+// placeCanonicalFace. Их z не используем, его масштаб модель угадывает грубо.
+// error — средний промах точек в долях размера лица.
+export function meshPose(landmarks){
+  const pts = RIGID.map(i => landmarks[i]);
+  const s0 = Math.max(1e-6, spread(pts) / spread(RIGID_POINTS));
+  const [top, bottom] = [landmarks[10], landmarks[152]];
+  const roll0 = Math.atan2(top[0]-bottom[0], bottom[1]-top[1]);
+  const { pose, cost } = MESH_STARTS.map(yaw => solvePose(RIGID_POINTS, pts, s0, [yaw, roll0], 0, Math.PI/2))
+    .reduce((a, b) => b.cost < a.cost ? b : a);
+  const [s, yaw, pitch, roll] = pose, [cx, cy] = project(pose, [0, BOX_CENTER_Y, BOX_CENTER_Z]);
+  return { cx, cy, size: s*BOX_SIZE, roll, yaw, pitch, error: Math.sqrt(cost/pts.length)*s0 / (s*BOX_SIZE) };
+}
+
+/* ─────────────────────── посадка меша ─────────────────────────────── */
+const fromPivot = (yaw, pitch, x, y, z) => rotate(yaw, pitch, [x, y - BOX_CENTER_Y, z - BOX_CENTER_Z]);
+
 // Лендмарки (478, нормализованные координаты кадра, как у FaceLandmarker) по
-// боксу лица. roll — наклон линии глаз в кадре; при yaw вместе с pitch она
-// наклоняется и сама, эту часть вычитаем.
+// боксу лица. roll — крен головы в плоскости кадра (не наклон линии глаз, см.
+// eyeLineLean).
 // blend — { jawOpen, ... } из facetracks.js, без него лицо нейтральное. depth —
 // сжатие по z; ориентацию можно снимать только с несжатого (depth = 1).
 export function placeCanonicalFace({ cx, cy, size, roll, yaw = 0, pitch = 0 }, frameW, frameH, { blend = null, depth = DEPTH } = {}){
   const k = size / BOX_SIZE;
-  const tilt = roll - Math.atan2(Math.sin(pitch)*Math.sin(yaw), Math.cos(yaw));
-  const cos = Math.cos(tilt)*k, sin = Math.sin(tilt)*k;
-  const turn = (x, y, z) => rotate(yaw, pitch, [x, y - BOX_CENTER_Y, z - BOX_CENTER_Z]);
+  const cos = Math.cos(roll)*k, sin = Math.sin(roll)*k;
+  const turn = (x, y, z) => fromPivot(yaw, pitch, x, y, z);
   const noseZ = turn(...vertex(1))[2];
   return POINTS.map((p, i) => {
     const [px, py] = blend ? deform(p, WEIGHTS[i], blend) : p;

@@ -15,7 +15,7 @@ import { createRecorder, dataUrlToBlobSync, extensionForMime } from './record.js
 import { createAudioAnalyzer } from './audio.js';
 import { isMobileDevice } from './responsive.js';
 import { processVideoFile, VideoFileError, VideoFileCanceled } from './videofile.js';
-import { FILE_PRESET, flattenAnchor, fitRig, skinBackAmount } from './filemask.js';
+import { FILE_PRESET, flattenAnchor, fitRig, skinBackAmount, coverFace } from './filemask.js';
 
 // ─── удержание маски при потере трекинга лица (см. loop()) ────────────────
 // Поворот головы, рука перед камерой, резкое движение — detectForVideo
@@ -957,10 +957,20 @@ function createFileMaskHost({ sameMask }){
     tracker.updateAnchor(neutral, aspect, rig.anchor, rig.userScale);
     flattenAnchor(rig.anchor, rig.userScale);
   }
-  function pose(rig, lms, neutral, { blend: b, yaw }){
+  // Бокс и нос лица из пикселей кадра в мир; X там зеркальный, см. toWorld
+  function coverTarget({ cx, cy, size, cover: c }){
+    const at = (x, y) => toWorld({ x: (cx+x)/W, y: (cy+y)/H, z: 0 }, aspect, new THREE.Vector3());
+    const a = at(c.boxX - c.w/2, c.boxY + c.h/2), b = at(c.boxX + c.w/2, c.boxY - c.h/2);
+    return { box: { x0: b.x, x1: a.x, y0: a.y, y1: b.y }, nose: at(c.noseX, c.noseY), center: at(0, 0), size: size/H*2 };
+  }
+  function pose(rig, lms, neutral, p){
+    const { blend: b, yaw } = p;
     placeAnchor(rig, neutral);
     rig.skin.setBackAlongView(skinBackAmount(yaw));
-    if (rig.showSkin) rig.skin.updateGeometry(lms, aspect);
+    if (rig.showSkin){
+      rig.skin.updateGeometry(lms, aspect);
+      coverFace(rig.skin.object3D.geometry, coverTarget(p));
+    }
     rig.mouth.updateGeometry(lms, aspect);
     rig.jawOpen = b.jawOpen;
     rig.mouthEnergy = mouthEnergyOf(b);

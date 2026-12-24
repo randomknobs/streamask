@@ -4,7 +4,7 @@
 // сглаживание симметричное (вперёд и назад) и не отстаёт. Чистые функции, без DOM.
 
 import { SCORE_NEW } from './yunet.js';
-import { headAngles } from './canonical.js';
+import { headAngles, profileYaw, planeRoll, eyeLineLean, noseAt } from './canonical.js';
 
 const MATCH_DIST_K = 0.8;     // порог сопоставления, доли размера бокса
 const MAX_SIZE_RATIO = 2;     // бокс вдвое больше или меньше — это не то же лицо
@@ -26,7 +26,13 @@ const SMOOTH_POS_S = 0.3;     // полная ширина окна для cx/cy
 const SMOOTH_SHAPE_S = 0.8;   // и для size/roll
 const SMOOTH_TURN_S = 0.5;    // и для yaw/pitch
 const TURN_MEDIAN = 5;        // детекций в окне медианы перед сглаживанием
-const MAX_YAW = 50*Math.PI/180, MAX_PITCH = 25*Math.PI/180;
+const DEG = Math.PI/180;
+const MAX_YAW = 50*DEG, MAX_YAW_BIG = 80*DEG, MAX_PITCH = 25*DEG;
+const BIG_FROM = 110, BIG_SIZE = 150; // px: между ними плавно включается всё, что ниже про профиль
+const PROFILE = [30*DEG, 45*DEG];     // с такого yaw лицо считаем по носу, а не по глазам
+const MESH_FADE_S = 0.3;      // за столько поза из FaceLandmarker сменяется позой из YuNet
+const MESH_SPIKE = 15*DEG;    // меш точнее пяти точек, медиана нужна ему только от явных срывов
+const MESH_MIN_RUN = 3;       // кадров подряд, иначе это случайное срабатывание
 const TURN_FULL_SIZE = 60;    // px: на лицах мельче точки шумят, веса и сам поворот меньше
 const TURN_HALF_SIZE = 30;    // с этого размера поворот вдвое слабее
 const FADE_S = 0.15;
@@ -101,18 +107,43 @@ export function matchBoxes(boxes, tracks, distK = MATCH_DIST_K){
   return result;
 }
 
+const clamp = (v, max) => Math.min(max, Math.max(-max, v));
+const smoothstep = (a, b, x) => { const k = Math.min(1, Math.max(0, (x-a)/(b-a))); return k*k*(3 - 2*k); };
+const bigness = size => smoothstep(BIG_FROM, BIG_SIZE, size);
+const profileness = (size, yaw) => bigness(size)*smoothstep(...PROFILE, Math.abs(yaw));
+
+// Углы по пяти точкам. На крупном лице в профиль — по выносу носа, и центр маски
+// сдвигается так, чтобы её нос совпал с настоящим: бокс тянется до уха, и по
+// нему одному маска уезжала бы назад. shift и nose — в долях размера.
+function turnOf(det, box){
+  const { yaw: fitted, pitch } = headAngles(det.points), side = profileYaw(det.points, box);
+  const yaw = fitted + (side - fitted)*profileness(box.size, side);
+  const face = { ...box, yaw: clamp(yaw, MAX_YAW_BIG), pitch: clamp(pitch, MAX_PITCH) };
+  face.roll = planeRoll(det.points, face.yaw, face.pitch);
+  const [x, y] = noseAt(face), [nx, ny] = det.points[2], k = profileness(box.size, yaw)/box.size;
+  return {
+    yaw, pitch, tilt: face.roll,
+    shiftX: (nx - x)*k, shiftY: (ny - y)*k,
+    noseX: (nx - box.cx)/box.size, noseY: (ny - box.cy)/box.size,
+  };
+}
+const TURN_KEYS = ['yaw', 'pitch', 'shiftX', 'shiftY', 'noseX', 'noseY'];
+
 function toBox(det){
   const [re, le] = det.points;
   const dx = le[0] - re[0], dy = le[1] - re[1], size = Math.max(det.w, det.h);
+  const box = { cx: det.x + det.w/2, cy: det.y + det.h/2, size };
   return {
-    det, cx: det.x + det.w/2, cy: det.y + det.h/2, size,
+    det, ...box, w: det.w, h: det.h,
     roll: Math.atan2(dy, dx),
     // на профиле глаза почти сливаются, и угол линии между ними — шум
     rollWeight: Math.max(1e-3, Math.hypot(dx, dy) / size),
     sure: det.score >= SCORE_NEW,
     weight: det.score >= SCORE_NEW ? 1 : LOW_WEIGHT,
-    ...headAngles(det.points),
+    ...turnOf(det, box),
+    mesh: det.mesh ?? null,
     turnWeight: det.score * Math.min(1, size/TURN_FULL_SIZE)**2,
+    tiltWeight: det.score,
     blend: det.blend ?? null,
   };
 }
@@ -208,13 +239,14 @@ function extend(p, dir, frames, cuts, pan, view){
 const median = a => a.sort((x, y) => x - y)[a.length >> 1];
 
 // Точки YuNet изредка срываются на кадр-другой, взвешенное среднее такой выброс
-// размазало бы в заметный кивок.
-function dropTurnSpikes(points){
+// размазало бы в заметный кивок. Отклонения до limit оставляем как есть.
+function dropTurnSpikes(points, limit = 0){
+  const pick = (v, m) => Math.abs(v - m) > limit ? m : v;
   const half = TURN_MEDIAN >> 1;
   return points.map((p, k) => {
     const from = Math.max(0, Math.min(k - half, points.length - TURN_MEDIAN));
     const near = points.slice(from, from + TURN_MEDIAN);
-    return { ...p, yaw: median(near.map(q => q.yaw)), pitch: median(near.map(q => q.pitch)) };
+    return { ...p, yaw: pick(p.yaw, median(near.map(q => q.yaw))), pitch: pick(p.pitch, median(near.map(q => q.pitch))) };
   });
 }
 
@@ -235,8 +267,8 @@ function restoreCut(points, { W, H }){
     const near = [...whole].sort((a, b) => Math.abs(a.i - p.i) - Math.abs(b.i - p.i)).slice(0, CUT_REFERENCE);
     const w = median(near.map(q => q.det.w)), h = median(near.map(q => q.det.h));
     return {
-      ...p, size: Math.max(w, h), rollWeight: p.rollWeight*0.2,
-      yaw: median(near.map(q => q.yaw)), pitch: median(near.map(q => q.pitch)),
+      ...p, w, h, size: Math.max(w, h), rollWeight: p.rollWeight*0.2, tiltWeight: p.tiltWeight*0.2,
+      ...Object.fromEntries(TURN_KEYS.map(key => [key, median(near.map(q => q[key]))])),
       cx: c.l === c.r ? p.cx : c.l ? det.x + det.w - w/2 : det.x + w/2,
       cy: c.t === c.b ? p.cy : c.t ? det.y + det.h - h/2 : det.y + h/2,
     };
@@ -264,23 +296,87 @@ export function blendCurves(times, points){
 }
 
 /* ─────────────────────── готовые треки ────────────────────────────── */
+const COVER_KEYS = ['boxX', 'boxY', 'w', 'h', 'noseX', 'noseY'];
+
 // 1 на лицах от TURN_FULL_SIZE, плавно до 0.5 на мелких
 function turnGain(size){
   const k = Math.min(1, Math.max(0, (size - TURN_HALF_SIZE)/(TURN_FULL_SIZE - TURN_HALF_SIZE)));
   return 0.5 + 0.5*k*k*(3 - 2*k);
 }
 
+// Значение ряда points (по порядку времени) в момент t, между точками линейно
+function lerpAt(times, values, t){
+  let i = 1;
+  while (i < times.length-1 && times[i] < t) i++;
+  if (times.length < 2) return values[0];
+  const k = Math.min(1, Math.max(0, (t - times[i-1])/(times[i] - times[i-1])));
+  return values[i-1] + (values[i] - values[i-1])*k;
+}
+
+// Поза из FaceLandmarker поверх сглаженной позы из YuNet (base, правится на
+// месте). Храним разницу между ними: внутри участка с данными она берётся вся,
+// вне его держится и за MESH_FADE_S сходит на нет, а движение при этом идёт от
+// YuNet. Короткий пропуск участок не рвёт.
+const MESH_KEYS = { cx: SMOOTH_POS_S, cy: SMOOTH_POS_S, size: SMOOTH_SHAPE_S, roll: SMOOTH_SHAPE_S, yaw: SMOOTH_TURN_S, pitch: SMOOTH_TURN_S };
+function applyMesh(points, times, base){
+  const runs = [];
+  for (const p of points){
+    if (!p.mesh) continue;
+    const q = { ...p.mesh, t: p.t }, run = runs.at(-1);
+    if (run && q.t - run.at(-1).t <= MESH_FADE_S + TIME_EPS) run.push(q); else runs.push([q]);
+  }
+  const parts = runs.filter(r => r.length >= MESH_MIN_RUN).map(r => {
+    const run = dropTurnSpikes(r, MESH_SPIKE), ts = run.map(q => q.t);
+    for (let i=1; i<run.length; i++) run[i].roll = run[i-1].roll + ANGLE(run[i].roll - run[i-1].roll);
+    const curves = Object.fromEntries(Object.entries(MESH_KEYS)
+      .map(([key, window]) => [key, smooth(ts, run.map(q => q[key]), window)]));
+    const from = times.findIndex(t => t >= ts[0] - 1e-6), to = times.findLastIndex(t => t <= ts.at(-1) + 1e-6);
+    const diff = {};
+    for (const key in MESH_KEYS) diff[key] = i => {
+      const d = lerpAt(ts, curves[key], times[i]) - base[key][i];
+      return key === 'roll' ? ANGLE(d) : d;
+    };
+    return { from, to, diff };
+  });
+  if (!parts.length) return;
+
+  const out = Object.fromEntries(Object.keys(MESH_KEYS).map(k => [k, Float64Array.from(base[k])]));
+  const near = (part, i) => 1 - smoothstep(0, MESH_FADE_S, times[i] - times[part.to]);
+  let n = 0; // первый участок, который ещё не кончился
+  for (let i=0; i<times.length; i++){
+    while (n < parts.length && parts[n].to < i) n++;
+    const a = parts[n-1], b = parts[n], inside = b && b.from <= i;
+    const wa = a ? near(a, i) : 0, wb = b ? 1 - smoothstep(0, MESH_FADE_S, times[b.from] - times[i]) : 0;
+    const w = inside ? 1 : Math.max(wa, wb);
+    if (w === 0) continue;
+    for (const key in MESH_KEYS){
+      let d;
+      if (inside) d = b.diff[key](i);
+      else if (!a) d = b.diff[key](b.from);
+      else {
+        d = a.diff[key](a.to);
+        if (b) d += (b.diff[key](b.from) - d)*(times[i] - times[a.to])/(times[b.from] - times[a.to]);
+      }
+      out[key][i] += d*w;
+    }
+  }
+  for (const key in MESH_KEYS) base[key].set(out[key]);
+}
+
 // Точки трека -> сглаженные значения на каждом кадре, пропуски линейно, плюс
 // достроенные за краем кадра начало (head) и хвост (tail).
 function finishTrack(tr, frames, cuts, pan, view){
-  const points = dropTurnSpikes(restoreCut(tr.points, view));
+  const points = dropTurnSpikes(restoreCut(tr.points, view)).map(p => ({
+    ...p, boxX: p.cx, boxY: p.cy, noseX: p.cx + p.noseX*p.size, noseY: p.cy + p.noseY*p.size,
+    cx: p.cx + p.shiftX*p.size, cy: p.cy + p.shiftY*p.size,
+  }));
   const first = tr.points[0].i, last = tr.points.at(-1).i, n = last - first + 1;
   const col = { times: new Float64Array(n) };
-  const keys = ['cx', 'cy', 'size', 'roll', 'rollWeight', 'weight', 'yaw', 'pitch', 'turnWeight'];
+  const keys = ['cx', 'cy', 'size', 'roll', 'rollWeight', 'weight', 'yaw', 'pitch', 'turnWeight', 'tilt', 'tiltWeight', 'boxX', 'boxY', 'w', 'h', 'noseX', 'noseY'];
   for (const k of keys) col[k] = new Float64Array(n);
   points.forEach((a, p) => {
     const b = points[p+1];
-    if (b) b.roll = a.roll + ANGLE(b.roll - a.roll);
+    if (b) for (const key of ['roll', 'tilt']) b[key] = a[key] + ANGLE(b[key] - a[key]);
     for (let i=a.i; i<(b ? b.i : a.i+1); i++){
       const k = b ? (frames[i].t - a.t) / (b.t - a.t) : 0;
       for (const key of keys) col[key][i-first] = b ? a[key] + (b[key]-a[key])*k : a[key];
@@ -291,15 +387,31 @@ function finishTrack(tr, frames, cuts, pan, view){
   const cx = smooth(col.times, col.cx, SMOOTH_POS_S, col.weight);
   const cy = smooth(col.times, col.cy, SMOOTH_POS_S, col.weight);
   const size = smooth(col.times, col.size, SMOOTH_SHAPE_S, col.weight).map(v => Math.max(1, v));
-  const roll = smooth(col.times, col.roll, SMOOTH_SHAPE_S, rollWeight);
+  const eyeLine = smooth(col.times, col.roll, SMOOTH_SHAPE_S, rollWeight);
+  const tilt = smooth(col.times, col.tilt, SMOOTH_SHAPE_S, col.tiltWeight);
   const turn = (values, max) => smooth(col.times, values, SMOOTH_TURN_S, col.turnWeight)
-    .map((v, k) => Math.min(max, Math.max(-max, v)) * turnGain(size[k]));
-  const yaw = turn(col.yaw, MAX_YAW), pitch = turn(col.pitch, MAX_PITCH);
-  const shape = k => ({ roll: roll[k], yaw: yaw[k], pitch: pitch[k] });
-  const seen = Array.from(col.times, (t, k) => ({ i: first+k, t, cx: cx[k], cy: cy[k], size: size[k], ...shape(k) }));
+    .map((v, k) => clamp(v, max(size[k])) * turnGain(size[k]));
+  const yaw = turn(col.yaw, s => MAX_YAW + (MAX_YAW_BIG - MAX_YAW)*bigness(s)), pitch = turn(col.pitch, () => MAX_PITCH);
+  // в профиль линия глаз ничего не говорит о крене, там он по всем пяти точкам
+  const roll = eyeLine.map((v, k) => {
+    const byEyes = v - eyeLineLean(yaw[k], pitch[k]);
+    return byEyes + ANGLE(tilt[k] - byEyes)*profileness(size[k], yaw[k]);
+  });
+  // скорость за краем кадра меряем до applyMesh: переход между позами — не движение лица
+  const along = Array.from(col.times, (t, k) => ({ i: first+k, t, cx: cx[k], cy: cy[k], size: size[k] }));
+  applyMesh(tr.points, col.times, { cx, cy, size, roll, yaw, pitch });
+  for (let k=0; k<n; k++){ yaw[k] = clamp(yaw[k], MAX_YAW_BIG); pitch[k] = clamp(pitch[k], MAX_PITCH); size[k] = Math.max(1, size[k]); }
 
-  const head = extend(seen, -1, frames, cuts, pan, view).map(p => ({ ...p, ...shape(0) }));
-  const tail = extend(seen, 1, frames, cuts, pan, view).map(p => ({ ...p, ...shape(n-1) }));
+  // что маска обязана закрыть: бокс и нос, относительно центра маски
+  const cover = Object.fromEntries(Object.entries({ boxX: cx, boxY: cy, w: null, h: null, noseX: cx, noseY: cy })
+    .map(([key, from]) => [key, smooth(col.times, col[key], SMOOTH_POS_S, col.weight).map((v, k) => from ? v - from[k] : v)]));
+  const shape = k => ({ size: size[k], roll: roll[k], yaw: yaw[k], pitch: pitch[k],
+    ...Object.fromEntries(COVER_KEYS.map(key => [key, cover[key][k]])) });
+  const seen = along.map((p, k) => ({ ...p, cx: cx[k], cy: cy[k], ...shape(k) }));
+
+  const beyond = (dir, k) => extend(along, dir, frames, cuts, pan, view)
+    .map(p => ({ ...p, cx: p.cx + cx[k] - along[k].cx, cy: p.cy + cy[k] - along[k].cy, ...shape(k) }));
+  const head = beyond(-1, 0), tail = beyond(1, n-1);
   return { points: tr.points, first, last, path: [...head, ...seen, ...tail] };
 }
 
@@ -325,6 +437,7 @@ function toCurves(tr, frames, cuts){
   const times = col('t');
   return {
     times, cx: col('cx'), cy: col('cy'), size: col('size'), roll: col('roll'), yaw: col('yaw'), pitch: col('pitch'),
+    cover: Object.fromEntries(COVER_KEYS.map(key => [key, col(key)])),
     blend: blendCurves(times, tr.points),
     // за краем кадра, на склейке и на краях ролика маска не гаснет, а обрывается
     hardStart: from < tr.first || from === 0 || cuts.has(from),
@@ -357,7 +470,8 @@ function limitFaces(tracks, frameCount){
 }
 
 // frames: [{ t, duration, faces, diff, shift }] по порядку; faces — результат
-// YuNet (у каждого лица ещё blend — { jawOpen, ... } или null), diff —
+// YuNet (у каждого лица ещё blend — { jawOpen, ... } или null и mesh — поза из
+// FaceLandmarker в величинах placeCanonicalFace или null), diff —
 // signatureDiff с предыдущим кадром, shift — сдвиг фона от него же в пикселях.
 // view: { W, H, maxRadius } — кадр и радиус маски в размерах лица.
 export function buildTracks(frames, view){
@@ -454,7 +568,8 @@ export function sampleTrack(tr, t){
   const at = a => a[lo] + (a[hi] - a[lo])*k;
   const fadeIn = tr.hardStart ? 1 : (t - T[0]) / FADE_S;
   const fadeOut = tr.hardEnd ? 1 : (T[n-1] - t) / FADE_S;
-  return { cx: at(tr.cx), cy: at(tr.cy), size: at(tr.size), roll: at(tr.roll), yaw: at(tr.yaw), pitch: at(tr.pitch),
+  const cover = Object.fromEntries(COVER_KEYS.map(key => [key, at(tr.cover[key])]));
+  return { cover, cx: at(tr.cx), cy: at(tr.cy), size: at(tr.size), roll: at(tr.roll), yaw: at(tr.yaw), pitch: at(tr.pitch),
            blend: Object.fromEntries(BLEND_KEYS.map(key => [key, at(tr.blend[key])])),
            opacity: Math.min(1, Math.max(0, Math.min(fadeIn, fadeOut))) };
 }

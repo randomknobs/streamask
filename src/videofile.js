@@ -9,12 +9,13 @@
 // импортируются динамически: лайву они не нужны и весят много, а чистые
 // функции ниже можно проверять в node.
 //
-// Два прохода. Первый находит лица (YuNet) и их мимику (FaceLandmarker на
-// увеличенном кропе, из него только blendshapes) на всех кадрах и строит гладкие треки, второй рисует маски по готовым трекам и кодирует. Поэтому
-// сглаживание видит и будущее, и прошлое и маска не отстаёт.
+// Два прохода. Первый находит на всех кадрах лица (YuNet), их мимику и позу
+// крупных лиц (FaceLandmarker на увеличенном кропе) и строит гладкие треки,
+// второй рисует маски по готовым трекам и кодирует. Поэтому сглаживание видит и
+// будущее, и прошлое и маска не отстаёт.
 
 import { YUNET_SIZE, FRAME_PAD, TILE_PAD, SCORE_NEW, createYunet } from './yunet.js';
-import { placeCanonicalFace } from './canonical.js';
+import { placeCanonicalFace, meshPose } from './canonical.js';
 import { estimateShift, toGray } from './motion.js';
 import { BLEND_KEYS, buildTracks, sampleTrack, frameSignature, signatureDiff } from './facetracks.js';
 import { maskRegion, faceRegion, meanLuma, finishLayer, createGain } from './masklayer.js';
@@ -28,7 +29,10 @@ const FIND_SHARE = 0.85; // доля первого прохода в общем
 const THUMB_SIZE = 320;               // копия кадра для склеек и движения камеры
 const CROP_MARGIN = 1.8;              // кроп для мимики, доли бокса
 const CROP_SIZES = [256, 512];        // мелкие увеличиваем до 256, крупные уменьшаем до 512
-const MAX_NOSE_OFFSET = 0.35;         // доли бокса, см. createBlendReader
+const MAX_NOSE_OFFSET = 0.35;         // доли бокса, см. createFaceReader
+const MESH_MIN_SIZE = 150;            // px: на лицах мельче позе FaceLandmarker верить нельзя
+const MESH_MAX_ERROR = 0.05;          // меш не похож на лицо в такой позе, доли размера
+const MESH_MAX_OUTSIDE = 0.3;         // доля точек за краем кадра: там модель их додумывает
 const MAX_BLEND_FACES = 12;           // на кадр, самые крупные: масок всё равно не больше 10
 const YIELD_EVERY_MS = 60; // как часто отдавать управление странице (cancel, превью, прогресс)
 
@@ -71,8 +75,20 @@ async function createFileLandmarker(){
   });
 }
 
-// Мимика лица по боксу YuNet: { jawOpen, ... } или null, если не сработало.
-function createBlendReader(landmarker, frame){
+// Поза крупного лица по мешу или null, если меш ей не соответствует
+function readMesh(landmarks, toFrame, det, frame){
+  const box = Math.max(det.w, det.h);
+  if (box <= MESH_MIN_SIZE) return null;
+  const points = landmarks.map(toFrame);
+  const outside = points.filter(([x, y]) => x < 0 || y < 0 || x > frame.w || y > frame.h).length;
+  if (outside > MESH_MAX_OUTSIDE*points.length) return null;
+  const mesh = meshPose(points);
+  return mesh.error < MESH_MAX_ERROR && mesh.size > box*0.6 && mesh.size < box*1.6 ? mesh : null;
+}
+
+// Мимика и поза лица по боксу YuNet: { blend, mesh }. blend — { jawOpen, ... } или
+// null, если FaceLandmarker не сработал, mesh — см. readMesh.
+function createFaceReader(landmarker, frame){
   const crops = CROP_SIZES.map(size => createCpuCanvas(size, size));
   return det => {
     const box = Math.max(det.w, det.h), side = box*CROP_MARGIN;
@@ -81,14 +97,16 @@ function createBlendReader(landmarker, frame){
     crop.ctx.fillRect(0, 0, crop.w, crop.h); // за краем кадра — чёрное
     crop.ctx.drawImage(frame.canvas, -x*k, -y*k, frame.w*k, frame.h*k);
     const res = landmarker.detect(crop.canvas);
-    const nose = res.faceLandmarks?.[0]?.[1], scores = res.faceBlendshapes?.[0]?.categories;
-    if (!nose || !scores) return null;
-    // в кроп попадает и соседняя голова; лендмарк нужен, только чтобы отличить её
+    const landmarks = res.faceLandmarks?.[0], scores = res.faceBlendshapes?.[0]?.categories;
+    if (!landmarks || !scores) return { blend: null, mesh: null };
+    const toFrame = p => [x + p.x*side, y + p.y*side];
+    // в кроп попадает и соседняя голова, отличаем её по носу
     const [nx, ny] = det.points[2];
-    if (Math.hypot(x + nose.x*side - nx, y + nose.y*side - ny) > MAX_NOSE_OFFSET*box) return null;
+    const [lx, ly] = toFrame(landmarks[1]);
+    if (Math.hypot(lx - nx, ly - ny) > MAX_NOSE_OFFSET*box) return { blend: null, mesh: null };
     const blend = Object.fromEntries(BLEND_KEYS.map(key => [key, 0]));
     for (const { categoryName, score } of scores) if (categoryName in blend) blend[categoryName] = score;
-    return blend;
+    return { blend, mesh: readMesh(landmarks, toFrame, det, frame) };
   };
 }
 
@@ -134,7 +152,7 @@ async function findFaces({ sink, detector, landmarker, W, H, start, duration, pr
   const padSmall = Math.max(W, H) + 2*TILE_PAD > YUNET_SIZE ? createPadded(W, H, W*FRAME_PAD, H*FRAME_PAD, k) : null;
   const tk = Math.min(1, THUMB_SIZE / Math.max(W, H));
   const thumb = createCpuCanvas(Math.max(1, Math.round(W*tk)), Math.max(1, Math.round(H*tk)));
-  const readBlend = createBlendReader(landmarker, frame);
+  const readFace = createFaceReader(landmarker, frame);
 
   const frames = [];
   let prev = null;
@@ -150,7 +168,7 @@ async function findFaces({ sink, detector, landmarker, W, H, start, duration, pr
     const bySize = [...next.faces].sort((a, b) => Math.max(b.w, b.h) - Math.max(a.w, a.h));
     for (const det of bySize.slice(0, MAX_BLEND_FACES)){
       if (!await keepGoing()) break;
-      det.blend = readBlend(det);
+      Object.assign(det, readFace(det));
     }
 
     const shift = prev ? estimateShift(prev.gray, next.gray, behindPeople(prev.faces, W, H)) : { x: 0, y: 0 };
