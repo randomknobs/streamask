@@ -10,30 +10,35 @@
 // функции ниже можно проверять в node.
 //
 // Два прохода. Первый находит на всех кадрах лица (YuNet), их мимику и позу
-// крупных лиц (FaceLandmarker на увеличенном кропе) и строит гладкие треки,
+// крупных лиц (FaceLandmarker на увеличенном кропе), узнаёт людей (SFace) и строит гладкие треки,
 // второй рисует маски по готовым трекам и кодирует. Поэтому сглаживание видит и
 // будущее, и прошлое и маска не отстаёт.
 
 import { YUNET_SIZE, FRAME_PAD, TILE_PAD, SCORE_NEW, createYunet } from './yunet.js';
 import { placeCanonicalFace, meshPose } from './canonical.js';
 import { estimateShift, toGray } from './motion.js';
-import { BLEND_KEYS, buildTracks, sampleTrack, frameSignature, signatureDiff } from './facetracks.js';
+import { createSface } from './sface.js';
+import { createEmbedSchedule } from './people.js';
+import { BLEND_KEYS, CUT_MIN, buildTracks, sampleTrack, frameSignature, signatureDiff } from './facetracks.js';
 import { maskRegion, faceRegion, meanLuma, finishLayer, createGain } from './masklayer.js';
 
 const MP_BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.12'; // та же версия и модель, что в tracking.js
 const MP_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
 const ORT_WASM = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.wasm'; // та же версия, что в importmap
 const YUNET_URL = new URL('../models/face_detection_yunet_2023mar.onnx', import.meta.url).href;
+const SFACE_URL = new URL('../models/face_recognition_sface_2021dec_int8.onnx', import.meta.url).href;
 
 const FIND_SHARE = 0.85; // доля первого прохода в общем прогрессе: поиск лиц дольше рендера
 const THUMB_SIZE = 320;               // копия кадра для склеек и движения камеры
 const CROP_MARGIN = 1.8;              // кроп для мимики, доли бокса
 const CROP_SIZES = [256, 512];        // мелкие увеличиваем до 256, крупные уменьшаем до 512
 const MAX_NOSE_OFFSET = 0.35;         // доли бокса, см. createFaceReader
+const MIN_OTHER_DIST = 0.3;           // ближе этого к центру лица — не сосед, а вторая детекция его же
 const MESH_MIN_SIZE = 150;            // px: на лицах мельче позе FaceLandmarker верить нельзя
 const MESH_MAX_ERROR = 0.05;          // меш не похож на лицо в такой позе, доли размера
 const MESH_MAX_OUTSIDE = 0.3;         // доля точек за краем кадра: там модель их додумывает
-const MAX_BLEND_FACES = 12;           // на кадр, самые крупные: масок всё равно не больше 10
+const MAX_FACES = 12;                 // на кадр, для мимики и узнавания: самые крупные: масок всё равно не больше 10
+const MASK_KEEP_S = 0.5;
 const YIELD_EVERY_MS = 60; // как часто отдавать управление странице (cancel, превью, прогресс)
 
 /* ─────────────────────── ошибки ───────────────────────────────────── */
@@ -55,15 +60,25 @@ function describeDiscard(reason, codec){
 }
 
 /* ─────────────────────── обработка ────────────────────────────────── */
-async function createFileDetector(){
+// Детектор лиц (YuNet) и вектора для узнавания (SFace)
+async function createFaceModels(){
   const ort = await import('onnxruntime-web');
   // Pages не отдаёт COOP/COEP, без них многопоточный wasm недоступен
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.wasmPaths = { wasm: ORT_WASM };
-  const res = await fetch(YUNET_URL);
-  if (!res.ok) throw new Error(`could not load the face detector (HTTP ${res.status})`);
-  const session = await ort.InferenceSession.create(new Uint8Array(await res.arrayBuffer()), { executionProviders: ['wasm'] });
-  return createYunet(ort, session);
+  const load = async (url, name) => {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`could not load the ${name} (HTTP ${res.status})`);
+    // logSeverityLevel: у SFace сотни безобидных предупреждений о формате графа
+    return ort.InferenceSession.create(new Uint8Array(await res.arrayBuffer()), { executionProviders: ['wasm'], logSeverityLevel: 3 });
+  };
+  const detector = createYunet(ort, await load(YUNET_URL, 'face detector'));
+  try {
+    return { detector, sface: createSface(ort, await load(SFACE_URL, 'face recognition model')) };
+  } catch (err){
+    await detector.dispose().catch(() => {});
+    throw err;
+  }
 }
 
 async function createFileLandmarker(){
@@ -86,24 +101,49 @@ function readMesh(landmarks, toFrame, det, frame){
   return mesh.error < MESH_MAX_ERROR && mesh.size > box*0.6 && mesh.size < box*1.6 ? mesh : null;
 }
 
+// Закрасить на кропе соседние лица, чтобы FaceLandmarker не взял чужое. Если
+// боксы пересекаются, закрашиваем только сторону соседа: граница делит отрезок
+// между центрами пропорционально размерам. at — координаты кадра -> кроп.
+function hideOthers(ctx, det, others, at){
+  const c = f => [f.x + f.w/2, f.y + f.h/2], size = f => Math.max(f.w, f.h), [cx, cy] = c(det);
+  for (const o of others){
+    const [ox, oy] = c(o), dx = ox - cx, dy = oy - cy, d = Math.hypot(dx, dy);
+    if (o.score < SCORE_NEW || d < MIN_OTHER_DIST*size(det)) continue; // ложная детекция на самом лице
+    ctx.save();
+    if (o.x < det.x + det.w && o.x + o.w > det.x && o.y < det.y + det.h && o.y + o.h > det.y){
+      const k = size(det)/(size(det) + size(o)), mx = cx + dx*k, my = cy + dy*k, r = 4*size(o)/d;
+      ctx.beginPath(); // полуплоскость соседа, большим прямоугольником
+      [[-dy, dx], [dy, -dx], [dy + dx, -dx + dy], [-dy + dx, dx + dy]].forEach(([x, y], i) => {
+        const p = at(mx + x*r, my + y*r);
+        if (i) ctx.lineTo(...p); else ctx.moveTo(...p);
+      });
+      ctx.clip();
+    }
+    const [x0, y0] = at(o.x, o.y), [x1, y1] = at(o.x + o.w, o.y + o.h);
+    ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+    ctx.restore();
+  }
+}
+
 // Мимика и поза лица по боксу YuNet: { blend, mesh }. blend — { jawOpen, ... } или
 // null, если FaceLandmarker не сработал, mesh — см. readMesh.
 function createFaceReader(landmarker, frame){
   const crops = CROP_SIZES.map(size => createCpuCanvas(size, size));
-  return det => {
+  return (det, faces) => {
+    const others = faces.filter(f => f !== det);
     const box = Math.max(det.w, det.h), side = box*CROP_MARGIN;
     const x = det.x + det.w/2 - side/2, y = det.y + det.h/2 - side/2;
     const crop = side <= CROP_SIZES[0] ? crops[0] : crops[1], k = crop.w/side;
     crop.ctx.fillRect(0, 0, crop.w, crop.h); // за краем кадра — чёрное
     crop.ctx.drawImage(frame.canvas, -x*k, -y*k, frame.w*k, frame.h*k);
+    hideOthers(crop.ctx, det, others, (X, Y) => [(X-x)*k, (Y-y)*k]);
     const res = landmarker.detect(crop.canvas);
     const landmarks = res.faceLandmarks?.[0], scores = res.faceBlendshapes?.[0]?.categories;
     if (!landmarks || !scores) return { blend: null, mesh: null };
     const toFrame = p => [x + p.x*side, y + p.y*side];
-    // в кроп попадает и соседняя голова, отличаем её по носу
-    const [nx, ny] = det.points[2];
-    const [lx, ly] = toFrame(landmarks[1]);
-    if (Math.hypot(lx - nx, ly - ny) > MAX_NOSE_OFFSET*box) return { blend: null, mesh: null };
+    // и всё же проверяем по носу, что это не соседняя голова
+    const nose = toFrame(landmarks[1]), away = f => Math.hypot(nose[0] - f.points[2][0], nose[1] - f.points[2][1]);
+    if (away(det) > MAX_NOSE_OFFSET*box || others.some(o => away(o) <= away(det))) return { blend: null, mesh: null };
     const blend = Object.fromEntries(BLEND_KEYS.map(key => [key, 0]));
     for (const { categoryName, score } of scores) if (categoryName in blend) blend[categoryName] = score;
     return { blend, mesh: readMesh(landmarks, toFrame, det, frame) };
@@ -144,7 +184,7 @@ function behindPeople(faces, W, H){
 }
 
 // Первый проход: лица, мимика, движение фона и отличие от предыдущего кадра.
-async function findFaces({ sink, detector, landmarker, W, H, start, duration, preview, keepGoing, onProgress }){
+async function findFaces({ sink, detector, sface, landmarker, W, H, start, duration, preview, keepGoing, onProgress }){
   const frame = createCpuCanvas(W, H);
   const padFull = createPadded(W, H, TILE_PAD, TILE_PAD, 1);
   // уменьшенный кадр — для крупных лиц, не помещающихся в тайл
@@ -152,7 +192,7 @@ async function findFaces({ sink, detector, landmarker, W, H, start, duration, pr
   const padSmall = Math.max(W, H) + 2*TILE_PAD > YUNET_SIZE ? createPadded(W, H, W*FRAME_PAD, H*FRAME_PAD, k) : null;
   const tk = Math.min(1, THUMB_SIZE / Math.max(W, H));
   const thumb = createCpuCanvas(Math.max(1, Math.round(W*tk)), Math.max(1, Math.round(H*tk)));
-  const readFace = createFaceReader(landmarker, frame);
+  const readFace = createFaceReader(landmarker, frame), toEmbed = createEmbedSchedule(SCORE_NEW);
 
   const frames = [];
   let prev = null;
@@ -164,18 +204,24 @@ async function findFaces({ sink, detector, landmarker, W, H, start, duration, pr
     const thumbPixels = thumb.pixels();
     const next = { signature: frameSignature(thumbPixels), gray: toGray(thumbPixels) };
 
-    next.faces = await detector.detect(padFull(frame.canvas), padSmall?.(frame.canvas) ?? null, keepGoing);
+    const diff = prev ? signatureDiff(prev.signature, next.signature) : 0;
+
+    const full = padFull(frame.canvas);
+    next.faces = await detector.detect(full, padSmall?.(frame.canvas) ?? null, keepGoing);
     const bySize = [...next.faces].sort((a, b) => Math.max(b.w, b.h) - Math.max(a.w, a.h));
-    for (const det of bySize.slice(0, MAX_BLEND_FACES)){
+    for (const det of bySize.slice(0, MAX_FACES)){
       if (!await keepGoing()) break;
-      Object.assign(det, readFace(det));
+      Object.assign(det, readFace(det, next.faces));
+    }
+    for (const det of toEmbed(bySize, timestamp, diff > CUT_MIN).slice(0, MAX_FACES)){
+      if (!await keepGoing()) break;
+      det.embedding = await sface.embed(full, det.points);
     }
 
     const shift = prev ? estimateShift(prev.gray, next.gray, behindPeople(prev.faces, W, H)) : { x: 0, y: 0 };
     // первый кадр мог начаться до start: Conversion подрезает его так же
     frames.push({
-      t: Math.max(start, timestamp), duration: d, faces: next.faces,
-      diff: prev ? signatureDiff(prev.signature, next.signature) : 0,
+      t: Math.max(start, timestamp), duration: d, faces: next.faces, diff,
       shift: { x: shift.x*W/thumb.w, y: shift.y*H/thumb.h },
     });
     prev = next;
@@ -198,12 +244,19 @@ function createPainter({ host, tracks, W, H }){
   const layer = document.createElement('canvas');
   layer.width = W; layer.height = H;
   const layerCtx = layer.getContext('2d');
-  const masks = []; // по номеру маски: { rig, gain, track }
+  const masks = []; // по номеру человека: { rig, gain, track }
+  const lastTime = []; // когда он виден в последний раз: потом его маску можно освободить
+  for (const tr of tracks) lastTime[tr.rig] = Math.max(lastTime[tr.rig] ?? -Infinity, tr.times.at(-1));
 
   return {
     paint(sample, ctx, t){
       sample.draw(frame.ctx, 0, 0, W, H); // сам учитывает rotation
       ctx.drawImage(frame.canvas, 0, 0);
+      masks.forEach((m, n) => {
+        if (!m || lastTime[n] > t - MASK_KEEP_S) return;
+        host.disposeRig(m.rig);
+        masks[n] = null;
+      });
 
       const faces = tracks.map(track => ({ track, pose: sampleTrack(track, t) }))
         .filter(f => f.pose && f.pose.opacity > 0)
@@ -243,7 +296,7 @@ export async function processVideoFile({ file, canvas, host, signal, onStage, on
   }
   const checkCanceled = () => { if (signal.aborted) throw new VideoFileCanceled(); };
 
-  let input = null, detector = null, landmarker = null, conversion = null, painter = null;
+  let input = null, detector = null, sface = null, landmarker = null, conversion = null, painter = null;
   let finished = false; // хук может ещё висеть на yield, когда execute() уже упал
   const onAbort = () => { conversion?.cancel().catch(() => {}); };
   signal.addEventListener('abort', onAbort);
@@ -313,14 +366,14 @@ export async function processVideoFile({ file, canvas, host, signal, onStage, on
     if (!conversion.isValid) throw new VideoFileError('This file cannot be converted to mp4.');
 
     onStage?.('loading face models…');
-    detector = await createFileDetector();
+    ({ detector, sface } = await createFaceModels());
     landmarker = await createFileLandmarker();
     checkCanceled();
 
     onStage?.('step 1 of 2: finding faces…');
     const sink = new MB.CanvasSink(track, { width: W, height: H, fit: 'fill', poolSize: 2 });
     const frames = await findFaces({
-      sink, detector, landmarker, W, H, start, preview: ctx, keepGoing,
+      sink, detector, sface, landmarker, W, H, start, preview: ctx, keepGoing,
       duration: await track.computeDuration() - start,
       onProgress: p => onProgress?.(p*FIND_SHARE),
     });
@@ -350,5 +403,6 @@ export async function processVideoFile({ file, canvas, host, signal, onStage, on
     host.end();
     landmarker?.close();
     await detector?.dispose().catch(() => {});
+    await sface?.dispose().catch(() => {});
   }
 }

@@ -1,18 +1,20 @@
 // Треки лиц для режима видеофайла. Первый проход собирает боксы YuNet и мимику
 // по всем кадрам, здесь из них строятся готовые гладкие траектории: { cx, cy,
-// size, roll, yaw, pitch, blend } на каждый кадр. Весь ролик известен заранее, поэтому
-// сглаживание симметричное (вперёд и назад) и не отстаёт. Чистые функции, без DOM.
+// size, roll, yaw, pitch, blend } на каждый кадр. Весь ролик известен заранее,
+// поэтому сглаживание симметричное (вперёд и назад) и не отстаёт. Кто из лиц кто —
+// в people.js. Чистые функции, без DOM.
 
 import { SCORE_NEW } from './yunet.js';
 import { headAngles, profileYaw, planeRoll, eyeLineLean, noseAt } from './canonical.js';
+import { markFaces, matchFaces, isNear, remember, untangle, relink, groupPeople } from './people.js';
 
 const MATCH_DIST_K = 0.8;     // порог сопоставления, доли размера бокса
-const MAX_SIZE_RATIO = 2;     // бокс вдвое больше или меньше — это не то же лицо
 const LOW_MATCH_DIST_K = 0.5; // для неуверенных детекций строже: среди них больше ложных
 const LOW_WEIGHT = 0.3;       // и в сглаживании они весят меньше
 const MAX_GAP_S = 1;          // пропуски до этого интерполируем
 const MAX_EXTEND_S = 1.5;     // столько ведём лицо, ушедшее за край кадра
 const VELOCITY_S = 0.3;       // по стольким секундам меряем его скорость
+const VELOCITY_POINTS = 30;   // не больше стольких детекций, при 60 fps это полсекунды
 const EDGE_MARGIN = 0.1;      // "у края": бокс не дальше этого от края, доли размера
 const CUT_MARGIN = 0.04;      // бокс ближе этого к краю — лицо обрезано, доли размера
 const CUT_REFERENCE = 9;      // по стольким целым кадрам берём его настоящий размер
@@ -50,7 +52,7 @@ export const BLEND_KEYS = ['jawOpen', 'jawLeft', 'jawRight', 'mouthFunnel', 'mou
    даёт одиночный пик. Быстрое движение держит разницу высокой несколько кадров
    подряд, вспышка даёт два пика рядом, поэтому сравниваем с обоими соседями. */
 const GRID = 16;
-const CUT_MIN = 0.08;
+export const CUT_MIN = 0.08;
 const CUT_RATIO = 3;
 
 export function frameSignature({ rgba, w, h }){
@@ -85,28 +87,6 @@ export function findCuts(diffs){
 }
 
 /* ─────────────────────── сборка треков ────────────────────────────── */
-// Пары разбираются по глобально минимальной дистанции, но не дальше порога.
-// tracks: массивы возможных положений { cx, cy, size }. Возвращает массив
-// длиной boxes: индекс трека или -1.
-export function matchBoxes(boxes, tracks, distK = MATCH_DIST_K){
-  const pairs = [];
-  tracks.forEach((places, t) => boxes.forEach((b, i) => {
-    for (const p of places){
-      const big = Math.max(b.size, p.size), small = Math.min(b.size, p.size);
-      const d = Math.hypot(b.cx - p.cx, b.cy - p.cy);
-      if (d <= distK*big && big <= MAX_SIZE_RATIO*small) pairs.push({ t, i, d });
-    }
-  }));
-  pairs.sort((a, b) => a.d - b.d || a.t - b.t || a.i - b.i);
-  const result = new Array(boxes.length).fill(-1), used = new Set();
-  for (const p of pairs){
-    if (result[p.i] !== -1 || used.has(p.t)) continue;
-    result[p.i] = p.t;
-    used.add(p.t);
-  }
-  return result;
-}
-
 const clamp = (v, max) => Math.min(max, Math.max(-max, v));
 const smoothstep = (a, b, x) => { const k = Math.min(1, Math.max(0, (x-a)/(b-a))); return k*k*(3 - 2*k); };
 const bigness = size => smoothstep(BIG_FROM, BIG_SIZE, size);
@@ -145,6 +125,7 @@ function toBox(det){
     turnWeight: det.score * Math.min(1, size/TURN_FULL_SIZE)**2,
     tiltWeight: det.score,
     blend: det.blend ?? null,
+    embedding: det.embedding ?? null,
   };
 }
 
@@ -436,7 +417,7 @@ function toCurves(tr, frames, cuts){
   const col = key => Float64Array.from(path, p => p[key]);
   const times = col('t');
   return {
-    times, cx: col('cx'), cy: col('cy'), size: col('size'), roll: col('roll'), yaw: col('yaw'), pitch: col('pitch'),
+    rig: tr.rig, times, cx: col('cx'), cy: col('cy'), size: col('size'), roll: col('roll'), yaw: col('yaw'), pitch: col('pitch'),
     cover: Object.fromEntries(COVER_KEYS.map(key => [key, col(key)])),
     blend: blendCurves(times, tr.points),
     // за краем кадра, на склейке и на краях ролика маска не гаснет, а обрывается
@@ -471,21 +452,33 @@ function limitFaces(tracks, frameCount){
 
 // frames: [{ t, duration, faces, diff, shift }] по порядку; faces — результат
 // YuNet (у каждого лица ещё blend — { jawOpen, ... } или null и mesh — поза из
-// FaceLandmarker в величинах placeCanonicalFace или null), diff —
+// FaceLandmarker в величинах placeCanonicalFace или null; у части лиц embedding —
+// вектор SFace), diff —
 // signatureDiff с предыдущим кадром, shift — сдвиг фона от него же в пикселях.
-// view: { W, H, maxRadius } — кадр и радиус маски в размерах лица.
+// view: { W, H, maxRadius } — кадр и радиус маски в размерах лица. rig у готового
+// трека — номер человека: у одного и того же он один через все склейки.
 export function buildTracks(frames, view){
   const cuts = findCuts(frames.map(f => f.diff));
   const pan = cameraPan(frames, cuts, view);
   const done = [];
   let active = [];
   frames.forEach((f, i) => {
-    // У потерянного трека два возможных места: где видели и куда ехал. У края
-    // ждём его дольше: столько же, сколько вели бы маску.
+    // Два возможных места: где видели и куда ехал. Рядом с другим лицом
+    // первое сбивает с толку, там только второе. Потерянный у края трек ждём
+    // дольше: столько же, сколько вели бы маску.
+    const lastSeen = active.map(tr => tr.points.at(-1));
     for (const tr of active){
       const last = tr.points.at(-1);
       tr.places = [last];
-      if (last.i === i-1) continue;
+      tr.near = isNear(last, lastSeen);
+      tr.lost = last.i !== i-1;
+      if (!tr.lost){
+        if (tr.points.length < 3) continue;
+        const { v } = motionAt(tr.points.slice(-VELOCITY_POINTS), 1, pan), dt = f.t - last.t;
+        const next = { size: last.size, cx: last.cx + v.x*dt, cy: last.cy + v.y*dt };
+        tr.places = tr.near ? [next] : [last, next];
+        continue;
+      }
       tr.ending ??= motionAt(tr.points, 1, pan);
       tr.moved = { x: (tr.moved?.x ?? 0) + pan[i].x, y: (tr.moved?.y ?? 0) + pan[i].y };
       const { rel } = tr.ending, dt = f.t - last.t;
@@ -502,57 +495,30 @@ export function buildTracks(frames, view){
     active = active.filter(keep);
 
     const boxes = f.faces.map(det => ({ ...toBox(det), i, t: f.t }));
-    const add = (tr, b) => { tr.points.push(b); tr.ending = tr.moved = undefined; };
+    markFaces(boxes, view);
+    const add = (tr, b) => { tr.points.push(b); remember(tr, b); tr.ending = tr.moved = undefined; };
     // сначала уверенные детекции, оставшимся трекам — слабые
     const sure = boxes.filter(b => b.sure), weak = boxes.filter(b => !b.sure);
-    const match = matchBoxes(sure, active.map(tr => tr.places));
+    const match = matchFaces(sure, active, MATCH_DIST_K);
     const free = active.filter((_, k) => !match.includes(k));
-    const weakMatch = matchBoxes(weak, free.map(tr => tr.places), LOW_MATCH_DIST_K);
+    const weakMatch = matchFaces(weak, free, LOW_MATCH_DIST_K);
     const current = active;
     sure.forEach((b, k) => {
       if (match[k] !== -1) add(current[match[k]], b);
-      else active = [...active, { points: [b] }];
+      else { const tr = { points: [] }; add(tr, b); active = [...active, tr]; }
     });
     weak.forEach((b, k) => { if (weakMatch[k] !== -1) add(free[weakMatch[k]], b); });
   });
   done.push(...active);
 
-  const finished = limitFaces(done.filter(tr => isReal(tr, frames)), frames.length)
+  const sameShot = (a, b) => { for (let i=a+1; i<=b; i++) if (cuts.has(i)) return false; return true; };
+  const whole = relink(untangle(done.filter(tr => tr.points.length)), MAX_GAP_S, sameShot);
+  const finished = limitFaces(whole.filter(tr => isReal(tr, frames)), frames.length)
     .map(tr => finishTrack(tr, frames, cuts, pan, view))
     .sort((a, b) => a.first - b.first);
   dropDuplicates(finished);
-  const tracks = finished.map(tr => toCurves(tr, frames, cuts))
-    // слева направо среди появившихся одновременно: определяет "первое лицо"
-    .sort((a, b) => a.times[0] - b.times[0] || a.cx[0] - b.cx[0]);
-  assignRigs(tracks);
-  return tracks;
-}
-
-// Номер маски для трека. Освободившаяся маска достаётся ближайшему новому
-// треку: человек после паузы или склейки остаётся в той же маске, а новые
-// (случайные) появляются, только когда заняты все прежние.
-function assignRigs(tracks){
-  const rigs = []; // последний трек каждой маски
-  const end = tr => tr.times.at(-1);
-  for (let i=0; i<tracks.length;){
-    let j = i;
-    while (j < tracks.length && tracks[j].times[0] === tracks[i].times[0]) j++;
-    const fresh = tracks.slice(i, j);
-    const pairs = fresh.flatMap(tr => rigs.map((prev, r) => ({ tr, r, prev })))
-      .filter(p => end(p.prev) < p.tr.times[0])
-      .map(p => ({ ...p, d: Math.hypot(p.tr.cx[0] - p.prev.cx.at(-1), p.tr.cy[0] - p.prev.cy.at(-1)) }))
-      .sort((a, b) => a.d - b.d);
-    const used = new Set();
-    for (const { tr, r } of pairs){
-      if (tr.rig !== undefined || used.has(r)) continue;
-      tr.rig = r; used.add(r);
-    }
-    for (const tr of fresh){
-      if (tr.rig === undefined) tr.rig = rigs.length;
-      rigs[tr.rig] = tr;
-    }
-    i = j;
-  }
+  groupPeople(finished, sameShot);
+  return finished.map(tr => toCurves(tr, frames, cuts)).sort((a, b) => a.times[0] - b.times[0] || a.rig - b.rig);
 }
 
 // Поза трека в момент t или null, если лица в этот момент нет.
