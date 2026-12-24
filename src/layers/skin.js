@@ -332,6 +332,12 @@ export function create(ctx){
   // от камеры" — это -az.
   const BACKWARD_SIGN = -1;
 
+  // Сдвиг назад задан в долях кадра, а не лица: на мелком повёрнутом лице кольцо
+  // уезжало бы вбок лопастью. Режим файла задаёт долю сдвига и направляет его
+  // строго вдоль луча зрения; null — как в лайве, вдоль оси лица.
+  let backAlongView = null;
+  const backDir = new THREE.Vector3();
+
   function applyExtension(landmarks, aspect){
     const pos = geometry.attributes.position.array;
     const uv  = geometry.attributes.uv.array;
@@ -346,6 +352,7 @@ export function create(ctx){
     ay.copy(tmpFore).sub(tmpChin).normalize();
     az.crossVectors(ax, ay).normalize();
     axOrtho.crossVectors(ay, az).normalize();
+    if (backAlongView !== null) backDir.set(0, 0, Math.sign(az.z)*backAlongView); else backDir.copy(az);
 
     centroid.set(0,0,0);
     for (const oi of OVAL_RING) centroid.set(centroid.x+pos[oi*3], centroid.y+pos[oi*3+1], centroid.z+pos[oi*3+2]);
@@ -386,7 +393,7 @@ export function create(ctx){
           .addScaledVector(vertVec, 1+vertGrowthAmt)
           .addScaledVector(lateralVec, lateralMult)
           .add(depthVec)
-          .addScaledVector(az, backAmt+widthBackAmt);
+          .addScaledVector(backDir, backAmt+widthBackAmt);
 
         const vi = extVertexIndex(r, i);
         pos[vi*3]=newPos.x; pos[vi*3+1]=newPos.y; pos[vi*3+2]=newPos.z;
@@ -548,6 +555,7 @@ export function create(ctx){
 
     setExtensionOverride(v){ extensionOverride = v; },
     setWidthExtensionOverride(v){ widthExtensionOverride = v; },
+    setBackAlongView(amount){ backAlongView = amount; },
 
     updateGeometry(landmarks, aspect){
       const pos = geometry.attributes.position.array;

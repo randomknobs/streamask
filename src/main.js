@@ -15,7 +15,7 @@ import { createRecorder, dataUrlToBlobSync, extensionForMime } from './record.js
 import { createAudioAnalyzer } from './audio.js';
 import { isMobileDevice } from './responsive.js';
 import { processVideoFile, VideoFileError, VideoFileCanceled } from './videofile.js';
-import { FILE_PRESET, flattenAnchor, fitRig } from './filemask.js';
+import { FILE_PRESET, flattenAnchor, fitRig, skinBackAmount } from './filemask.js';
 
 // ─── удержание маски при потере трекинга лица (см. loop()) ────────────────
 // Поворот головы, рука перед камерой, резкое движение — detectForVideo
@@ -952,9 +952,14 @@ function createFileMaskHost({ sameMask }){
 
   // Поза и мимика — уже готовые, без сглаживания лайва. neutral — то же лицо без
   // мимики: анкер строится и по подбородку, открытый рот качал бы всю маску.
-  function pose(rig, lms, neutral, b){
+  // Глубина у neutral настоящая, а не сжатая, как у lms: по ней считается поворот.
+  function placeAnchor(rig, neutral){
     tracker.updateAnchor(neutral, aspect, rig.anchor, rig.userScale);
-    flattenAnchor(rig.anchor);
+    flattenAnchor(rig.anchor, rig.userScale);
+  }
+  function pose(rig, lms, neutral, { blend: b, yaw }){
+    placeAnchor(rig, neutral);
+    rig.skin.setBackAlongView(skinBackAmount(yaw));
     if (rig.showSkin) rig.skin.updateGeometry(lms, aspect);
     rig.mouth.updateGeometry(lms, aspect);
     rig.jawOpen = b.jawOpen;
@@ -1012,15 +1017,16 @@ function createFileMaskHost({ sameMask }){
     },
     // Рисует одну маску и возвращает пиксели её области как есть из GL: снизу
     // вверх и зеркально по X. region — в координатах кадра.
-    renderFace(rig, { lms, neutral, pose: p, region, t }){
+    renderFace(rig, { lms, neutral, frontal, pose: p, region, t }){
       const gl = renderer.getContext();
       if (gl.isContextLost()) throw new Error('The graphics context was lost, try again or use a smaller video.');
       syncWithPanel(rig);
-      pose(rig, lms, neutral, p.blend);
       if (!rig.fitted){
+        placeAnchor(rig, frontal());
         fitRig(rig, toWorld({ x: p.cx/W, y: p.cy/H, z: 0 }, aspect, center), p.size/H*2);
         rig.fitted = true;
       }
+      pose(rig, lms, neutral, p);
       rig.faceEverSeen = true;
       rig.maskOpacity = p.opacity;
       applyFaceRenderState(rig);

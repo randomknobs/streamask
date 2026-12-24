@@ -85,23 +85,117 @@ const CANONICAL_XYZ = new Float32Array([
 
 // Те же оси, что у лендмарков: y вниз, z от зрителя.
 const vertex = i => [CANONICAL_XYZ[i*3], -CANONICAL_XYZ[i*3+1], -CANONICAL_XYZ[i*3+2]];
+const mean = ids => ids.map(vertex).reduce((s, p) => s.map((c, k) => c + p[k]/ids.length), [0, 0, 0]);
 const NOSE_Z = vertex(1)[2];
-// Радужка — в плоскости кончика носа, самой передней: на сплющенном лице глаза
-// иначе тонули бы в коже.
-const iris = ids => [...ids.map(vertex).reduce((s, p) => [s[0] + p[0]/ids.length, s[1] + p[1]/ids.length], [0, 0]), NOSE_Z];
-const EYE_R = iris([33, 133, 159, 145]), EYE_L = iris([263, 362, 386, 374]);
+const EYE_R = mean([33, 133, 159, 145]), EYE_L = mean([263, 362, 386, 374]);
 // 468 вершин + по 5 точек радужки на глаз (468..472 — правый, 473..477 — левый)
 const POINTS = [
   ...Array.from({ length: 468 }, (_, i) => vertex(i)),
   ...Array(5).fill(EYE_R), ...Array(5).fill(EYE_L),
 ];
+// Насколько глаза глубже кончика носа, в расстояниях между их внешними углами
+// (единица длины анкера).
+export const EYE_DEPTH = (EYE_R[2] - NOSE_Z) / (vertex(263)[0] - vertex(33)[0]);
 
 // Чему в сантиметрах модели соответствует бокс YuNet: медианы по 36 лицам
 // тестового кадра (сторона бокса и высота его центра).
 const BOX_SIZE = 19;
 const BOX_CENTER_Y = -0.15;
+// Глубина центра бокса: вокруг неё голова и поворачивается относительно него
+// (по тем же лицам, регрессия сдвига бокса на sin(yaw)).
+const BOX_CENTER_Z = -0.75;
 
-const DEPTH = 0.2; // рельеф почти убран: сбоку от него только лишние тени и пересечения
+// Рельеф почти убран: сбоку от него только лишние тени и пересечения. Сжимается
+// уже повёрнутое лицо, на x и y поворот действует по полной глубине.
+export const DEPTH = 0.2;
+
+/* ─────────────────────── поза по пяти точкам ──────────────────────── */
+// порядок точек YuNet: правый глаз, левый глаз, нос, правый и левый угол рта
+const ANCHORS = [EYE_R, EYE_L, vertex(1), vertex(61), vertex(291)];
+const MAX_ANGLE = 1.2;    // рад, предел yaw/pitch
+const ANGLE_PRIOR = 0.15; // притяжение yaw/pitch к нулю: пять точек плохо держат наклон
+
+// p = [масштаб, yaw, pitch, roll, tx, ty]; слабая перспектива
+function project([s, yaw, pitch, roll, tx, ty], v){
+  const [x, y] = rotate(yaw, pitch, v);
+  const cr = Math.cos(roll), sr = Math.sin(roll);
+  return [s*(cr*x - sr*y) + tx, s*(sr*x + cr*y) + ty];
+}
+
+function rotate(yaw, pitch, [x, y, z]){
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const z1 = -sy*x + cy*z;
+  return [cy*x + sy*z, cp*y - sp*z1, sp*y + cp*z1];
+}
+
+function solve(A, b){ // Гаусс с выбором ведущего
+  const n = b.length;
+  for (let i=0; i<n; i++){
+    let p = i;
+    for (let r=i+1; r<n; r++) if (Math.abs(A[r][i]) > Math.abs(A[p][i])) p = r;
+    [A[i], A[p]] = [A[p], A[i]]; [b[i], b[p]] = [b[p], b[i]];
+    for (let r=i+1; r<n; r++){
+      const k = A[r][i] / A[i][i];
+      for (let c=i; c<n; c++) A[r][c] -= k*A[i][c];
+      b[r] -= k*b[i];
+    }
+  }
+  for (let i=n-1; i>=0; i--){
+    for (let c=i+1; c<n; c++) b[i] -= A[i][c]*b[c];
+    b[i] /= A[i][i];
+  }
+  return b;
+}
+
+// Метод Левенберга — Марквардта по 6 параметрам позы. Невязки делим на
+// начальный масштаб, чтобы результат не зависел от размера лица в кадре.
+function fitPose(points){
+  const [re, le] = points;
+  const eyeDist = Math.max(1e-3, Math.hypot(le[0]-re[0], le[1]-re[1]));
+  const s0 = eyeDist / (EYE_L[0] - EYE_R[0]);
+  let p = [1, 0, 0, Math.atan2(le[1]-re[1], le[0]-re[0]), 0, 0];
+  const cx = points.reduce((s, q) => s + q[0]/5, 0), cy = points.reduce((s, q) => s + q[1]/5, 0);
+  const target = points.map(q => [(q[0]-cx)/s0, (q[1]-cy)/s0]);
+
+  const residuals = q => {
+    const r = [];
+    ANCHORS.forEach((a, i) => {
+      const t = project(q, a);
+      r.push(t[0] - target[i][0], t[1] - target[i][1]);
+    });
+    r.push(q[1]*ANGLE_PRIOR, q[2]*ANGLE_PRIOR);
+    return r;
+  };
+  const cost = r => r.reduce((s, v) => s + v*v, 0);
+
+  let r = residuals(p), e = cost(r), lambda = 1e-2;
+  for (let it=0; it<30; it++){
+    const J = p.map((_, k) => {
+      const q = [...p]; q[k] += 1e-4;
+      return residuals(q).map((v, i) => (v - r[i]) / 1e-4);
+    });
+    const A = J.map((a, i) => J.map((b, j) => a.reduce((s, v, k) => s + v*b[k], 0) + (i === j ? lambda : 0)));
+    const step = solve(A, J.map(a => -a.reduce((s, v, k) => s + v*r[k], 0)));
+    const q = p.map((v, k) => v + step[k]);
+    q[0] = Math.max(.2, q[0]);
+    for (const k of [1, 2]) q[k] = Math.min(MAX_ANGLE, Math.max(-MAX_ANGLE, q[k]));
+    const rq = residuals(q), eq = cost(rq);
+    if (eq < e){
+      const done = e - eq < 1e-8;
+      p = q; r = rq; e = eq; lambda *= .3;
+      if (done) break;
+    } else lambda *= 5;
+  }
+  return [p[0]*s0, p[1], p[2], p[3], p[4]*s0 + cx, p[5]*s0 + cy];
+}
+
+// yaw и pitch (рад) по пяти точкам YuNet. Плюс у pitch — голова опущена.
+export function headAngles(points){
+  const [, yaw, pitch] = fitPose(points);
+  return { yaw, pitch };
+}
+
+/* ─────────────────────── меш по боксу ─────────────────────────────── */
 
 // Мимика, сантиметры при blendshape = 1.
 const JAW_DROP = 3, JAW_SIDE = 0.8, MOUTH_SIDE = 0.7, SMILE_WIDE = 0.7, SMILE_UP = 0.7, PUCKER = 0.35;
@@ -134,17 +228,26 @@ function deform([x, y], { jaw, lips }, b){
 }
 
 // Лендмарки (478, нормализованные координаты кадра, как у FaceLandmarker) по
-// боксу лица. Только сдвиг, масштаб и roll: yaw и pitch по мелкому лицу — шум.
-// blend — { jawOpen, ... } из facetracks.js; без него лицо нейтральное.
-export function placeCanonicalFace({ cx, cy, size, roll }, frameW, frameH, blend = null){
-  const k = size / BOX_SIZE, cos = Math.cos(roll)*k, sin = Math.sin(roll)*k;
+// боксу лица. roll — наклон линии глаз в кадре; при yaw вместе с pitch она
+// наклоняется и сама, эту часть вычитаем.
+// blend — { jawOpen, ... } из facetracks.js, без него лицо нейтральное. depth —
+// сжатие по z; ориентацию можно снимать только с несжатого (depth = 1).
+export function placeCanonicalFace({ cx, cy, size, roll, yaw = 0, pitch = 0 }, frameW, frameH, { blend = null, depth = DEPTH } = {}){
+  const k = size / BOX_SIZE;
+  const tilt = roll - Math.atan2(Math.sin(pitch)*Math.sin(yaw), Math.cos(yaw));
+  const cos = Math.cos(tilt)*k, sin = Math.sin(tilt)*k;
+  const turn = (x, y, z) => rotate(yaw, pitch, [x, y - BOX_CENTER_Y, z - BOX_CENTER_Z]);
+  const noseZ = turn(...vertex(1))[2];
   return POINTS.map((p, i) => {
-    const [x, y0] = blend ? deform(p, WEIGHTS[i], blend) : p;
-    const y = y0 - BOX_CENTER_Y;
+    const [px, py] = blend ? deform(p, WEIGHTS[i], blend) : p;
+    const [x, y, z] = turn(px, py, p[2]);
+    // Радужку выносим в плоскость кончика носа, самую переднюю: на сплющенном
+    // лице глаза иначе тонули бы в коже. x и y — по настоящей глубине.
+    const front = i < 468 ? z : turn(px, py, NOSE_Z)[2];
     return {
       x: (cx + cos*x - sin*y) / frameW,
       y: (cy + sin*x + cos*y) / frameH,
-      z: (p[2] - NOSE_Z)*k*DEPTH / frameW,
+      z: (front - noseZ)*k*depth / frameW,
     };
   });
 }

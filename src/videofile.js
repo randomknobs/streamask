@@ -197,7 +197,10 @@ function createPainter({ host, tracks, W, H }){
         if (mask.track !== track){ mask.track = track; mask.gain.reset(); }
 
         const pixels = host.renderFace(mask.rig, {
-          lms: placeCanonicalFace(pose, W, H, pose.blend), neutral: placeCanonicalFace(pose, W, H), pose, region, t,
+          lms: placeCanonicalFace(pose, W, H, { blend: pose.blend }),
+          neutral: placeCanonicalFace(pose, W, H, { depth: 1 }),
+          frontal: () => placeCanonicalFace({ ...pose, yaw: 0, pitch: 0 }, W, H, { depth: 1 }),
+          pose, region, t,
         });
         const faceLuma = face && meanLuma(frame.ctx.getImageData(face.x, face.y, face.w, face.h).data);
         const image = new ImageData(region.w, region.h);

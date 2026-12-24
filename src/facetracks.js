@@ -1,9 +1,10 @@
 // Треки лиц для режима видеофайла. Первый проход собирает боксы YuNet и мимику
 // по всем кадрам, здесь из них строятся готовые гладкие траектории: { cx, cy,
-// size, roll, blend } на каждый кадр. Весь ролик известен заранее, поэтому
+// size, roll, yaw, pitch, blend } на каждый кадр. Весь ролик известен заранее, поэтому
 // сглаживание симметричное (вперёд и назад) и не отстаёт. Чистые функции, без DOM.
 
 import { SCORE_NEW } from './yunet.js';
+import { headAngles } from './canonical.js';
 
 const MATCH_DIST_K = 0.8;     // порог сопоставления, доли размера бокса
 const MAX_SIZE_RATIO = 2;     // бокс вдвое больше или меньше — это не то же лицо
@@ -23,6 +24,11 @@ const CONFIRM_FRAMES = 3;     // хотя бы столько кадров по�
 const MAX_FACES = 10;
 const SMOOTH_POS_S = 0.3;     // полная ширина окна для cx/cy
 const SMOOTH_SHAPE_S = 0.8;   // и для size/roll
+const SMOOTH_TURN_S = 0.5;    // и для yaw/pitch
+const TURN_MEDIAN = 5;        // детекций в окне медианы перед сглаживанием
+const MAX_YAW = 50*Math.PI/180, MAX_PITCH = 25*Math.PI/180;
+const TURN_FULL_SIZE = 60;    // px: на лицах мельче точки шумят, веса и сам поворот меньше
+const TURN_HALF_SIZE = 30;    // с этого размера поворот вдвое слабее
 const FADE_S = 0.15;
 const SMOOTH_BLEND_S = 0.1;   // короткое окно: моргание длится 3-5 кадров
 const BLEND_GAIN = 1.5;       // на мелких лицах мимика в натуральную величину не видна
@@ -105,6 +111,8 @@ function toBox(det){
     rollWeight: Math.max(1e-3, Math.hypot(dx, dy) / size),
     sure: det.score >= SCORE_NEW,
     weight: det.score >= SCORE_NEW ? 1 : LOW_WEIGHT,
+    ...headAngles(det.points),
+    turnWeight: det.score * Math.min(1, size/TURN_FULL_SIZE)**2,
     blend: det.blend ?? null,
   };
 }
@@ -197,9 +205,23 @@ function extend(p, dir, frames, cuts, pan, view){
   return dir > 0 ? out : out.reverse();
 }
 
+const median = a => a.sort((x, y) => x - y)[a.length >> 1];
+
+// Точки YuNet изредка срываются на кадр-другой, взвешенное среднее такой выброс
+// размазало бы в заметный кивок.
+function dropTurnSpikes(points){
+  const half = TURN_MEDIAN >> 1;
+  return points.map((p, k) => {
+    const from = Math.max(0, Math.min(k - half, points.length - TURN_MEDIAN));
+    const near = points.slice(from, from + TURN_MEDIAN);
+    return { ...p, yaw: median(near.map(q => q.yaw)), pitch: median(near.map(q => q.pitch)) };
+  });
+}
+
 // У лица, обрезанного краем кадра, YuNet ужимает бокс до видимой части: центр
 // прилипает к краю, размер падает. Дальняя от края сторона бокса при этом
 // точная, поэтому центр считаем от неё по размеру с ближайших целых кадров.
+// Точки за краем детектор додумывает, так что и поворот берём с целых.
 function restoreCut(points, { W, H }){
   const cut = points.map(({ det, size }) => {
     const m = CUT_MARGIN*size;
@@ -207,7 +229,6 @@ function restoreCut(points, { W, H }){
   });
   const whole = points.filter((_, k) => !Object.values(cut[k]).some(Boolean));
   if (!whole.length) return points; // сравнить не с чем
-  const median = a => a.sort((x, y) => x - y)[a.length >> 1];
   return points.map((p, k) => {
     const c = cut[k], { det } = p;
     if (!(c.l || c.r || c.t || c.b)) return p;
@@ -215,6 +236,7 @@ function restoreCut(points, { W, H }){
     const w = median(near.map(q => q.det.w)), h = median(near.map(q => q.det.h));
     return {
       ...p, size: Math.max(w, h), rollWeight: p.rollWeight*0.2,
+      yaw: median(near.map(q => q.yaw)), pitch: median(near.map(q => q.pitch)),
       cx: c.l === c.r ? p.cx : c.l ? det.x + det.w - w/2 : det.x + w/2,
       cy: c.t === c.b ? p.cy : c.t ? det.y + det.h - h/2 : det.y + h/2,
     };
@@ -242,13 +264,19 @@ export function blendCurves(times, points){
 }
 
 /* ─────────────────────── готовые треки ────────────────────────────── */
+// 1 на лицах от TURN_FULL_SIZE, плавно до 0.5 на мелких
+function turnGain(size){
+  const k = Math.min(1, Math.max(0, (size - TURN_HALF_SIZE)/(TURN_FULL_SIZE - TURN_HALF_SIZE)));
+  return 0.5 + 0.5*k*k*(3 - 2*k);
+}
+
 // Точки трека -> сглаженные значения на каждом кадре, пропуски линейно, плюс
 // достроенные за краем кадра начало (head) и хвост (tail).
 function finishTrack(tr, frames, cuts, pan, view){
-  const points = restoreCut(tr.points, view);
+  const points = dropTurnSpikes(restoreCut(tr.points, view));
   const first = tr.points[0].i, last = tr.points.at(-1).i, n = last - first + 1;
   const col = { times: new Float64Array(n) };
-  const keys = ['cx', 'cy', 'size', 'roll', 'rollWeight', 'weight'];
+  const keys = ['cx', 'cy', 'size', 'roll', 'rollWeight', 'weight', 'yaw', 'pitch', 'turnWeight'];
   for (const k of keys) col[k] = new Float64Array(n);
   points.forEach((a, p) => {
     const b = points[p+1];
@@ -264,10 +292,14 @@ function finishTrack(tr, frames, cuts, pan, view){
   const cy = smooth(col.times, col.cy, SMOOTH_POS_S, col.weight);
   const size = smooth(col.times, col.size, SMOOTH_SHAPE_S, col.weight).map(v => Math.max(1, v));
   const roll = smooth(col.times, col.roll, SMOOTH_SHAPE_S, rollWeight);
-  const seen = Array.from(col.times, (t, k) => ({ i: first+k, t, cx: cx[k], cy: cy[k], size: size[k], roll: roll[k] }));
+  const turn = (values, max) => smooth(col.times, values, SMOOTH_TURN_S, col.turnWeight)
+    .map((v, k) => Math.min(max, Math.max(-max, v)) * turnGain(size[k]));
+  const yaw = turn(col.yaw, MAX_YAW), pitch = turn(col.pitch, MAX_PITCH);
+  const shape = k => ({ roll: roll[k], yaw: yaw[k], pitch: pitch[k] });
+  const seen = Array.from(col.times, (t, k) => ({ i: first+k, t, cx: cx[k], cy: cy[k], size: size[k], ...shape(k) }));
 
-  const head = extend(seen, -1, frames, cuts, pan, view).map(p => ({ ...p, roll: roll[0] }));
-  const tail = extend(seen, 1, frames, cuts, pan, view).map(p => ({ ...p, roll: roll[n-1] }));
+  const head = extend(seen, -1, frames, cuts, pan, view).map(p => ({ ...p, ...shape(0) }));
+  const tail = extend(seen, 1, frames, cuts, pan, view).map(p => ({ ...p, ...shape(n-1) }));
   return { points: tr.points, first, last, path: [...head, ...seen, ...tail] };
 }
 
@@ -292,7 +324,7 @@ function toCurves(tr, frames, cuts){
   const col = key => Float64Array.from(path, p => p[key]);
   const times = col('t');
   return {
-    times, cx: col('cx'), cy: col('cy'), size: col('size'), roll: col('roll'),
+    times, cx: col('cx'), cy: col('cy'), size: col('size'), roll: col('roll'), yaw: col('yaw'), pitch: col('pitch'),
     blend: blendCurves(times, tr.points),
     // за краем кадра, на склейке и на краях ролика маска не гаснет, а обрывается
     hardStart: from < tr.first || from === 0 || cuts.has(from),
@@ -422,7 +454,7 @@ export function sampleTrack(tr, t){
   const at = a => a[lo] + (a[hi] - a[lo])*k;
   const fadeIn = tr.hardStart ? 1 : (t - T[0]) / FADE_S;
   const fadeOut = tr.hardEnd ? 1 : (T[n-1] - t) / FADE_S;
-  return { cx: at(tr.cx), cy: at(tr.cy), size: at(tr.size), roll: at(tr.roll),
+  return { cx: at(tr.cx), cy: at(tr.cy), size: at(tr.size), roll: at(tr.roll), yaw: at(tr.yaw), pitch: at(tr.pitch),
            blend: Object.fromEntries(BLEND_KEYS.map(key => [key, at(tr.blend[key])])),
            opacity: Math.min(1, Math.max(0, Math.min(fadeIn, fadeOut))) };
 }

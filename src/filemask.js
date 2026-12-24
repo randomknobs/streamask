@@ -2,6 +2,7 @@
 // пропорции на них выглядят грубо. Слои не меняются: только масштаб их групп,
 // оверрайды и матрица анкера снаружи.
 import * as THREE from 'three';
+import { DEPTH, EYE_DEPTH } from './canonical.js';
 
 export const FILE_PRESET = {
   skinExtension: 0.2, skinWidth: 0.25, density: 0.4,
@@ -13,12 +14,27 @@ export const FILE_PRESET = {
 
 const PULSE_MAX = 1.18; // амплитуда пульсации осколков, см. update() в shards.js
 
-// Сжать анкер вдоль его собственной Z. Вызывать до updateGeometry глаз и
-// бровей: они переводят точки в локальные координаты этой же матрицей.
-const flat = new THREE.Matrix4().makeScale(1, 1, FILE_PRESET.anchorDepth);
-export function flattenAnchor(anchor){
-  anchor.matrix.multiply(flat);
+// Сжать анкер вдоль его собственной Z. Сама матрица построена по несжатому лицу,
+// поэтому наклон плоскости слоёв сжимаем так же, как кожу (DEPTH), иначе при
+// повороте одна её половина ушла бы под кожу, а другая повисла бы перед ней.
+// Плоскость при повороте идёт не за кончиком носа, а за глазами: он торчит вперёд,
+// и брови с осколками съезжали бы вбок с лица.
+// Вызывать до updateGeometry глаз и бровей: они переводят точки в локальные
+// координаты этой же матрицей.
+export function flattenAnchor(anchor, userScale){
+  const e = anchor.matrix.elements;
+  // мир зеркальный, поэтому Z анкера направлена от камеры
+  e[12] += e[8]*EYE_DEPTH/userScale; e[13] += e[9]*EYE_DEPTH/userScale;
+  e[2] *= DEPTH; e[6] *= DEPTH;
+  for (const i of [8, 9, 10]) e[i] *= FILE_PRESET.anchorDepth;
   anchor.updateMatrixWorld(true);
+}
+
+// Кольцо удлинения кожи вынесено к камере. При сильном повороте дальняя его
+// сторона ложится на лицо и закрывала бы глаз, поэтому вынос убираем заранее.
+const RING_FADE = [20, 38]; // градусы yaw
+export function skinBackAmount(yaw){
+  return 1 - THREE.MathUtils.smoothstep(Math.abs(THREE.MathUtils.radToDeg(yaw)), ...RING_FADE);
 }
 
 // Круги { x, y, r }, накрывающие объект в плоскости XY его собственной группы
@@ -75,8 +91,9 @@ function fitScale(circles, ox, oy, radius, max){
 }
 
 // Вписать осколки и корону в круг maxRadius. center — центр лица в мировых
-// координатах, size — размер лица там же. Матрица анкера уже выставлена.
-// Пропорции трека постоянны, поэтому хватает одного раза на маску.
+// координатах, size — размер лица там же. Матрица анкера уже выставлена по лицу
+// анфас: пропорции трека постоянны, а при повороте плоские слои только сужаются,
+// поэтому хватает одного раза на маску.
 const inv = new THREE.Matrix4(), c = new THREE.Vector3();
 export function fitRig(rig, center, size){
   inv.copy(rig.anchor.matrixWorld).invert();
